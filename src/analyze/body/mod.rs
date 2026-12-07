@@ -3227,7 +3227,7 @@ impl<'a> BodyTyper<'a> {
                 if ctx.class_side
                     && method.as_str() == "new"
                     && recv.as_ref().map_or(true, |r| matches!(&*r.node, ExprNode::SelfRef))
-                    && matches!(recv_ty, Some(Ty::Class { .. }))
+                    && matches!(&recv_ty, Some(Ty::Class { id, args }) if !(id.0.as_str() == "Class" && args.len() == 1))
                     && !self.has_declared_constructor(recv_ty.as_ref())
                 {
                     for a in args.iter_mut() {
@@ -9383,7 +9383,7 @@ pub(crate) fn resolve_declared_type(
     let go = |inner: &Ty| resolve_declared_type(inner, scope, classes);
     match ty {
         Ty::Class { id, args } => {
-            if args.is_empty() {
+            if args.is_empty() && resolve_id(id).is_none() {
                 let raw = id.0.as_str();
                 let rooted = raw.starts_with("::");
                 let trimmed = raw.trim_start_matches("::");
@@ -9403,8 +9403,7 @@ pub(crate) fn resolve_declared_type(
                         }
                     }
                 }
-                if resolve_id(id).is_none()
-                    && let Some(owner_str) = trimmed.strip_suffix("::ClassMethods")
+                if let Some(owner_str) = trimmed.strip_suffix("::ClassMethods")
                     && !owner_str.is_empty()
                 {
                     let owner_raw = if rooted {
