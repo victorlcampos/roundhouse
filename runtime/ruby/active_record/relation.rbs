@@ -385,7 +385,8 @@ module ActiveRecord
     def first_n: (Integer | Float | String n) -> Array[Base]
     def last_n: (Integer | Float | String n) -> Array[Base]
     def count: () ?{ (Base) -> bool } -> Integer
-    def sum: (String | Symbol expr) -> Float
+    def sum: (String | Symbol expr) -> (Integer | Float)
+    private def integer_sum_column?: (String | Symbol expr) -> bool
     def minimum: (String | Symbol expr) -> untyped
     def maximum: (String | Symbol expr) -> untyped
     private def extreme: (String | Symbol expr, String function) -> untyped
