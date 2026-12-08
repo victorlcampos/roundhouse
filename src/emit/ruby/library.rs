@@ -12739,6 +12739,7 @@ fn is_gem_facade_root(root: &str) -> bool {
         "Markly"
             | "Nokogiri"
             | "Mail"
+            | "Marcel"
             | "ROTP"
             | "BCrypt"
             | "RQRCode"
