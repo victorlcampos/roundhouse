@@ -1621,7 +1621,11 @@ fn route_options_kept(call: &ruby_prism::CallNode<'_>, method: &str) -> bool {
             if empty_route_splat(&option) { return true; }
             option.as_assoc_node().is_some_and(|pair| match symbol_value(&pair.key()) {
                 Some(key) if key == "format" => !std::mem::replace(&mut format_seen, true) && literal_format(pair.value())
-                    && (http_method_from(method).is_some() || pair.value().as_true_node().is_some() || pair.value().as_regular_expression_node().is_some()),
+                    && (http_method_from(method).is_some()
+                        || pair.value().as_true_node().is_some()
+                        || pair.value().as_regular_expression_node().is_some()
+                        || (matches!(method, "scope" | "namespace" | "resources" | "resource")
+                            && pair.value().as_false_node().is_some())),
                 Some(key) if key != "defaults" && (pair.value().as_regular_expression_node().is_some() || (method == "scope" && eval::regex(&pair.value()).is_some_and(|(rx, unsupported_modifiers)| !unsupported_modifiers && scope_constraint_supported(&rx)))) => true,
                 Some(key) if key == "defaults" => !std::mem::replace(&mut defaults_seen, true)
                     && pair.value().as_hash_node().is_some_and(|hash| hash.elements().iter().all(&default_kept)),
@@ -3186,6 +3190,7 @@ fn ingest_namespace_route(
     let (mut path, mut module, mut as_prefix) =
         (Some(name.clone()), Some(name.clone()), Some(name));
     let mut defaults: IndexMap<Symbol, (String, Span)> = IndexMap::new();
+    let mut format_false = false;
     if let Some(args) = call.arguments() {
         for arg in args.arguments().iter() {
             let Some(kh) = arg.as_keyword_hash_node() else { continue };
@@ -3196,6 +3201,10 @@ fn ingest_namespace_route(
                 note_required_format(call, file, cx, key.as_str(), &value, &mut defaults);
                 if key == "defaults" {
                     parse_scope_defaults(&value, file, &mut defaults);
+                    continue;
+                }
+                if key == "format" && value.as_false_node().is_some() {
+                    format_false = true;
                     continue;
                 }
                 let facet = if value.as_nil_node().is_some() { Some(None) } else { rname(&value).map(Some) };
@@ -3210,7 +3219,15 @@ fn ingest_namespace_route(
             }
         }
     }
-    let entries = cx.with_scope_constraints(None, || block_entries(call, file, None, cx))?;
+    let mut entries = cx.with_scope_constraints(None, || block_entries(call, file, None, cx))?;
+    if format_false {
+        let mut outer = IndexMap::new();
+        outer.insert(
+            Symbol::from(crate::dialect::FORMAT_REQUIREMENT),
+            crate::dialect::FORMAT_NONE.to_string(),
+        );
+        merge_outer_constraints(&mut entries, &outer);
+    }
     Ok(RouteSpec::Scope {
         path,
         module,
@@ -3253,6 +3270,7 @@ fn ingest_scope_route(
     let mut frame: IndexMap<Symbol, Option<String>> = IndexMap::new();
     let mut seen_keys: HashSet<String> = HashSet::default();
     let mut mask_all = false;
+    let mut format_false = false;
     let guard = request_guard(call, file)?;
     if let Some(args) = call.arguments() {
         for (idx, arg) in args.arguments().iter().enumerate() {
@@ -3289,8 +3307,13 @@ fn ingest_scope_route(
                         }
                         None => mask_all = true,
                     }
-                    // `format:` stays on `note_required_format`; router/lowering internal keys and other scope options are not segment requirements.
-                    "format" | "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "shallow" | "shallow_path" | "shallow_prefix" | "path_names" | "action" | "to" | "via" | "blocks" | "options" => {}
+                    "format" => {
+                        if value.as_false_node().is_some() {
+                            format_false = true;
+                        }
+                    }
+                    // Router/lowering internal keys and other scope options are not segment requirements.
+                    "format_suffix" | crate::dialect::FORMAT_REQUIREMENT | crate::lower::routes::FORMAT_REQUIRED_KEY | "only" | "except" | "shallow" | "shallow_path" | "shallow_prefix" | "path_names" | "action" | "to" | "via" | "blocks" | "options" => {}
                     _ if !key.starts_with('*') && !REQUEST_CONSTRAINT_KEYS.contains(&key.as_str()) => {
                         let sym = Symbol::from(key.as_str());
                         frame.entry(sym.clone()).and_modify(|v| *v = None).or_insert_with(|| (value.as_regular_expression_node().is_some() || eval::regex(&value).is_some()).then(|| read_scope_constraint(el, &sym, file)).flatten());
@@ -3300,10 +3323,18 @@ fn ingest_scope_route(
             }
         }
     }
-    let entries = cx.push_scope_constraints(false, (!mask_all).then_some(frame), || match controller {
+    let mut entries = cx.push_scope_constraints(false, (!mask_all).then_some(frame), || match controller {
         Some(controller) => cx.with_scope_controller(Some(controller), || block_entries(call, file, None, cx)),
         None => block_entries(call, file, None, cx),
     })?;
+    if format_false {
+        let mut outer = IndexMap::new();
+        outer.insert(
+            Symbol::from(crate::dialect::FORMAT_REQUIREMENT),
+            crate::dialect::FORMAT_NONE.to_string(),
+        );
+        merge_outer_constraints(&mut entries, &outer);
+    }
     let scope = RouteSpec::Scope { path, module, as_prefix, defaults, nest: false, suppress_helpers: false, mount: false, within: ResourceScope::Nested, entries };
     Ok(match guard {
         Some(guard) => RouteSpec::Guarded { guard, entries: vec![scope] },
@@ -4828,6 +4859,14 @@ fn ingest_resources_route(
                             file,
                             &ctx,
                         )?);
+                    }
+                }
+                "format" => {
+                    if value.as_false_node().is_some() {
+                        constraints.insert(
+                            Symbol::from(crate::dialect::FORMAT_REQUIREMENT),
+                            crate::dialect::FORMAT_NONE.to_string(),
+                        );
                     }
                 }
                 // `path_names: { new: "sign_up" }` renames the `new` and `edit` segments. Rails also names a block's own action by it (`get :cancel`), which is read only where the name is the action's own.
