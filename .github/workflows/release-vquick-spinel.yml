@@ -11,7 +11,7 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     env:
-      TAG: vquick-spinel-26prs
+      TAG: vquick-spinel-27prs
       BASE_SPINEL_URL: https://github.com/victorlcampos/roundhouse/releases/download/vquick-spinel-23prs/roundhouse-spinel-linux-amd64.tar.gz
       BASE_SPINEL_SHA256: a7005528f60e30274fbe3671d1f7e1db3ed9b0ba42b523d3f495e54a62ffcad7
     steps:
