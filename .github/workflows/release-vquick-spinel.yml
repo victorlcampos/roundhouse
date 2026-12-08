@@ -1,0 +1,72 @@
+name: Build Roundhouse + Spinel Linux/amd64 toolchain release
+
+on:
+  push:
+    branches: [ release-vquick-spinel-linux-amd64 ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      TAG: vquick-spinel-30prs
+      BASE_SPINEL_URL: https://github.com/virtual360-io/roundhouse/releases/download/vquick-spinel-23prs/roundhouse-spinel-linux-amd64.tar.gz
+      BASE_SPINEL_SHA256: a7005528f60e30274fbe3671d1f7e1db3ed9b0ba42b523d3f495e54a62ffcad7
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Reuse verified matz/spinel@17ffbb75 binaries from vquick-spinel-23prs
+        run: |
+          mkdir -p /tmp/pkg
+          curl -fsSL "$BASE_SPINEL_URL" -o /tmp/base-toolchain.tar.gz
+          echo "${BASE_SPINEL_SHA256}  /tmp/base-toolchain.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/base-toolchain.tar.gz -C /tmp/pkg
+          rm -f /tmp/base-toolchain.tar.gz /tmp/pkg/bin/roundhouse
+          ls -lh /tmp/pkg/lib/spinel/spinel /tmp/pkg/lib/spinel/spin /tmp/pkg/lib/spinel/spinel_rbs_extract
+
+      - name: Build roundhouse (release, linux-x86_64)
+        run: |
+          cargo build --release --locked
+          strip target/release/roundhouse
+          cp target/release/roundhouse /tmp/pkg/bin/roundhouse
+          chmod 755 /tmp/pkg/bin/roundhouse
+          ls -lh target/release/roundhouse
+          ldd target/release/roundhouse
+
+      - name: Package toolchain tarball + SHA256SUMS
+        run: |
+          tar -C /tmp/pkg -czf roundhouse-spinel-linux-amd64.tar.gz bin lib
+          sha256sum roundhouse-spinel-linux-amd64.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          ls -lh roundhouse-spinel-linux-amd64.tar.gz
+
+      - name: Smoke test toolchain inside debian:bookworm-slim
+        run: |
+          docker run --rm -v "$PWD:/dist:ro" debian:bookworm-slim bash -euo pipefail -c '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends libjemalloc-dev libsqlite3-dev libssl-dev zlib1g-dev >/dev/null
+            tar -xzf /dist/roundhouse-spinel-linux-amd64.tar.gz -C /usr/local
+            roundhouse --version
+            roundhouse --help >/dev/null
+            spin --version
+          '
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete "$TAG" --yes || true
+          git tag -f "$TAG"
+          git push -f origin "$TAG"
+          gh release create "$TAG" \
+            roundhouse-spinel-linux-amd64.tar.gz \
+            SHA256SUMS \
+            --title "Roundhouse + Spinel Linux/amd64 toolchain ($TAG)" \
+            --notes "Built from virtual360-io/roundhouse@${{ github.sha }} (v360-once-all-prs including upstream PRs #2602 MemoryStore expires_in + Spinel Rails::Cache read/write and #2603 button_to params, form_with multipart, multiple file_field, UploadedFile IO.copy_stream) + matz/spinel@17ffbb75 on debian:bookworm-slim."
