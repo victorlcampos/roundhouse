@@ -20,44 +20,45 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install native build dependencies
+      - name: Build spinel inside debian:bookworm-slim (matz/spinel@17ffbb75)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            gcc make pkg-config libjemalloc-dev libsqlite3-dev libssl-dev zlib1g-dev
-
-      - name: Build spinel (matz/spinel@17ffbb75, linux-x86_64)
-        run: |
-          git clone https://github.com/matz/spinel.git /tmp/spinel
-          cd /tmp/spinel
-          git checkout 17ffbb75
-          make deps
-          make -j"$(nproc)" all bin/spin
-          sudo make install PREFIX=/usr/local
-          ls -lh /usr/local/bin/spin /usr/local/bin/spinel /usr/local/lib/spinel/spinel_rbs_extract
+          mkdir -p /tmp/pkg/bin /tmp/pkg/lib
+          docker run --rm -v /tmp/pkg:/pkg debian:bookworm-slim bash -euo pipefail -c '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends \
+              ca-certificates curl git gcc make pkg-config libc6-dev \
+              libjemalloc-dev libsqlite3-dev libssl-dev zlib1g-dev >/dev/null
+            git clone https://github.com/matz/spinel.git /tmp/spinel
+            cd /tmp/spinel
+            git checkout 17ffbb75
+            make deps
+            make -j"$(nproc)" all bin/spin
+            make install PREFIX=/usr/local
+            cp -a /usr/local/lib/spinel /pkg/lib/spinel
+            for f in /usr/local/bin/spin /usr/local/bin/spinel /usr/local/bin/spinel-*; do
+              [ -e "$f" ] || continue
+              base="$(basename "$f")"
+              if [ -L "$f" ]; then
+                ln -sf "../lib/spinel/$base" "/pkg/bin/$base"
+              else
+                cp -a "$f" "/pkg/bin/$base"
+              fi
+            done
+            chmod -R a+rX /pkg
+            ls -lh /pkg/lib/spinel/spinel /pkg/lib/spinel/spin /pkg/lib/spinel/spinel_rbs_extract
+          '
 
       - name: Build roundhouse (release, linux-x86_64)
         run: |
           cargo build --release --locked
           strip target/release/roundhouse
-          sudo install -m 755 target/release/roundhouse /usr/local/bin/roundhouse
-          ls -lh /usr/local/bin/roundhouse
-          ldd /usr/local/bin/roundhouse
+          cp target/release/roundhouse /tmp/pkg/bin/roundhouse
+          chmod 755 /tmp/pkg/bin/roundhouse
+          ls -lh target/release/roundhouse
+          ldd target/release/roundhouse
 
       - name: Package toolchain tarball + SHA256SUMS
         run: |
-          mkdir -p /tmp/pkg/bin /tmp/pkg/lib
-          cp -a /usr/local/lib/spinel /tmp/pkg/lib/spinel
-          cp -a /usr/local/bin/roundhouse /tmp/pkg/bin/roundhouse
-          for f in /usr/local/bin/spin /usr/local/bin/spinel /usr/local/bin/spinel-*; do
-            [ -e "$f" ] || continue
-            base="$(basename "$f")"
-            if [ -L "$f" ]; then
-              ln -sf "../lib/spinel/$base" "/tmp/pkg/bin/$base"
-            else
-              cp -a "$f" "/tmp/pkg/bin/$base"
-            fi
-          done
           tar -C /tmp/pkg -czf roundhouse-spinel-linux-amd64.tar.gz bin lib
           sha256sum roundhouse-spinel-linux-amd64.tar.gz > SHA256SUMS
           cat SHA256SUMS
@@ -71,11 +72,11 @@ jobs:
             tar -xzf /dist/roundhouse-spinel-linux-amd64.tar.gz -C /usr/local
             roundhouse --help >/dev/null
             spin --version
-            printf '%s\n' \
-              'require "openssl"' \
-              'require "sqlite3"' \
-              'db = SQLite3::Database.new(":memory:")' \
-              'puts OpenSSL::Digest::SHA256.hexdigest("ok") + ":" + db.execute("SELECT 42").inspect' \
+            printf "%s\n" \
+              "require \"openssl\"" \
+              "require \"sqlite3\"" \
+              "db = SQLite3::Database.new(\":memory:\")" \
+              "puts OpenSSL::Digest::SHA256.hexdigest(\"ok\") + \":\" + db.execute(\"SELECT 42\").inspect" \
               >/tmp/smoke.rb
             spinel /tmp/smoke.rb -o /tmp/smoke
             /tmp/smoke
@@ -92,4 +93,4 @@ jobs:
             roundhouse-spinel-linux-amd64.tar.gz \
             SHA256SUMS \
             --title "Roundhouse + Spinel Linux/amd64 toolchain ($TAG)" \
-            --notes "Built from victorlcampos/roundhouse@${{ github.sha }} (23 upstream PRs #2539-#2574) + matz/spinel@17ffbb75 on ubuntu-22.04 (glibc 2.35), verified inside debian:bookworm-slim."
+            --notes "Built from victorlcampos/roundhouse@${{ github.sha }} (23 upstream PRs #2539-#2574) + matz/spinel@17ffbb75 on debian:bookworm-slim (glibc 2.36 / sqlite3 3.40 / openssl 3.0)."
