@@ -20,13 +20,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build spinel inside debian:bookworm-slim (matz/spinel@17ffbb75)
+      - name: Build spinel inside ruby:3.4-slim-bookworm (matz/spinel@17ffbb75)
         run: |
           mkdir -p /tmp/pkg/bin /tmp/pkg/lib
-          docker run --rm -v /tmp/pkg:/pkg debian:bookworm-slim bash -euo pipefail -c '
+          docker run --rm -v /tmp/pkg:/pkg ruby:3.4-slim-bookworm bash -euo pipefail -c '
             apt-get update -qq
             apt-get install -y --no-install-recommends \
-              ca-certificates curl git gcc make pkg-config libc6-dev ruby \
+              ca-certificates curl git gcc make pkg-config libc6-dev \
               libjemalloc-dev libsqlite3-dev libssl-dev zlib1g-dev >/dev/null
             git clone https://github.com/matz/spinel.git /tmp/spinel
             cd /tmp/spinel
