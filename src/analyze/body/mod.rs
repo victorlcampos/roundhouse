@@ -4316,6 +4316,11 @@ impl<'a> BodyTyper<'a> {
                             && (is_string_array(args[0].ty.as_ref()) || is_symbol_array(args[0].ty.as_ref())) => None,
                         _ if method.as_str() == "to_query" && args.is_empty() && block.is_none()
                             && matches!(recv_ty, None | Some(Ty::Var { .. } | Ty::Untyped | Ty::Hash { .. })) => None,
+                        // `as_json` (with or without its options) on a receiver inference could not type is
+                        // `ActiveSupport::JSON.as_json` (lower::symbolize_keys): Rails' answer by kind, and the
+                        // object's own `as_json` for anything else. A nominal class with no `as_json` still refuses.
+                        _ if method.as_str() == "as_json" && args.len() <= 1 && block.is_none()
+                            && crate::lower::symbolize_keys::open_json_receiver(recv_ty.as_ref()) => None,
                         _ if matches!(method.as_str(), "to_query" | "instance_values" | "acts_like?" | "presence_in" | "as_json" | "with_options" | "pretty_inspect") => Some("Object extension"),
                         _ => None,
                     };

@@ -110,6 +110,45 @@ module ActiveSupport
       end
     end
 
+    # Rails' `Object#as_json` on a value no static type answers, which
+    # `lower::symbolize_keys` routes here: a `Data.define` member, an
+    # untyped reader, the element of an untyped list
+    # (`failed_cases.map(&:as_json)`). Rails answers by kind, and so does
+    # this: a Hash String-keyed with each value's `as_json` (its `only` /
+    # `except` options applied first), an Array each element's, a scalar
+    # what `jsonable` writes for it. Any other object answers its OWN
+    # `as_json`, the app's override (`def as_json(*) = { ... }`), with the
+    # options when the caller passed some, as Rails passes them on.
+    #
+    # An object with no `as_json` raises: Rails' fallback is its
+    # `instance_values` (or `to_hash`), which nothing here models, and
+    # answering some other JSON would be silently wrong.
+    def self.as_json(value, options = nil)
+      case value
+      when Array then value.map { |item| ActiveSupport::JSON.as_json(item, options) }
+      when Hash
+        out = {}
+        ActiveSupport::JSON.as_json_subset(value, options).each { |key, item| out[key.to_s] = ActiveSupport::JSON.as_json(item, options) }
+        out
+      when Float, Symbol, Time, nil, true, false, Integer, String then ActiveSupport::JSON.jsonable(value)
+      else
+        raise ArgumentError, "as_json: #{value.class} defines no as_json" unless value.respond_to?(:as_json)
+        options.nil? ? value.as_json : value.as_json(options)
+      end
+    end
+
+    # Rails' `Hash#as_json` subset: `only` slices the keys, else `except`
+    # drops them (`slice` / `except`, so a key matches as it is written).
+    def self.as_json_subset(hash, options)
+      return hash unless options.is_a?(Hash)
+      only = options[:only]
+      except = options[:except]
+      return hash if only.nil? && except.nil?
+      keep = !only.nil?
+      names = Array(keep ? only : except)
+      hash.select { |key, _| names.include?(key) == keep }
+    end
+
     # A Time as Rails' `TimeWithZone#as_json` writes it: `xmlschema(3)`,
     # three fractional digits (truncated, as xmlschema does) and the
     # offset, with `Z` for UTC. The runtime's Times stand in for

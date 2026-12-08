@@ -6,6 +6,8 @@ module ActiveSupport
     def self.load: (String text) -> untyped
     def self.dump: (untyped value) -> String
     def self.jsonable: (untyped value) -> untyped
+    def self.as_json: (untyped value, ?untyped options) -> untyped
+    def self.as_json_subset: (Hash[untyped, untyped] hash, untyped options) -> Hash[untyped, untyped]
     def self.time_json: (::Time t) -> String
     def self.time_fragment: (::Time? t) -> String
     def self.written: (String text) -> String

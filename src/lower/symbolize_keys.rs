@@ -84,24 +84,15 @@ fn is_request_params(e: &Expr) -> bool {
     }
 }
 
-/// A value with no static type read out of a container: an index,
-/// `fetch` or `dig` read, or the temporary `a&.b` binds it to
-/// (`(t = h["order"]) && t.as_json`). Such a value is a Hash, an Array
-/// or a scalar, whose `as_json` is Rails' core_ext one, and
-/// `ActiveSupport::JSON.jsonable` answers it. Any other untyped
-/// receiver (a plain local, an ivar, a helper call that the controller
-/// lowering may still type as a params class) can be a record with its
-/// own `as_json`, which `jsonable` does not model, so it is left alone.
-fn is_open_value(e: &Expr) -> bool {
-    if !matches!(e.ty.as_ref(), None | Some(Ty::Untyped | Ty::Var { .. })) {
-        return false;
-    }
-    match &*e.node {
-        ExprNode::Var { name, .. } => name.as_str().starts_with("__safe_nav"),
-        ExprNode::Send { recv: Some(r), method, .. } => {
-            !matches!(&*r.node, ExprNode::SelfRef)
-                && matches!(method.as_str(), "[]" | "fetch" | "dig")
-        }
+/// A type whose every value `ActiveSupport::JSON.jsonable` writes as
+/// Rails' `as_json` does: scalars, Times, and Hashes and Arrays of them.
+/// Anything that may be an object (a class, an unknown) is not.
+fn json_primitive(ty: &Ty) -> bool {
+    match ty {
+        Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Nil | Ty::Sym | Ty::Time => true,
+        Ty::Array { elem } => json_primitive(elem),
+        Ty::Hash { key, value } => json_primitive(key) && json_primitive(value),
+        Ty::Union { variants } => variants.iter().all(json_primitive),
         _ => false,
     }
 }
@@ -124,6 +115,13 @@ fn is_escape_false(e: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// A receiver whose `as_json` no static method answers, which
+/// `ActiveSupport::JSON.as_json` serves: the analysis admits exactly
+/// these, and this lowering routes exactly these.
+pub(crate) fn open_json_receiver(ty: Option<&Ty>) -> bool {
+    is_open(ty)
 }
 
 /// No static type answers for the value: unknown, or unknown or nil (an
@@ -364,10 +362,16 @@ pub(crate) fn rewrite_node(expr: &mut Expr, untyped_guard: bool) {
         ExprNode::Send { recv: Some(r), method, args, block: None, .. }
             if method.as_str() == "as_json"
                 && args.is_empty()
-                && (matches!(r.ty.as_ref(), Some(Ty::Hash { .. } | Ty::Array { .. }))
-                    || is_request_params(r)
-                    || is_open_value(r)) =>
+                && (matches!(r.ty.as_ref(), Some(Ty::Hash { .. } | Ty::Array { .. })) || is_request_params(r)) =>
         {
+            // A container that may hold an object (a record, a value
+            // class with its own `as_json`, an untyped element) takes
+            // `as_json`, which calls each object's own, as Rails' does.
+            let encoder = if is_request_params(r) || r.ty.as_ref().is_some_and(json_primitive) {
+                "jsonable"
+            } else {
+                "as_json"
+            };
             let ty = match r.ty.as_ref() {
                 Some(Ty::Array { .. }) => Ty::Array { elem: std::sync::Arc::new(Ty::Untyped) },
                 Some(Ty::Hash { .. }) => Ty::Hash {
@@ -392,13 +396,48 @@ pub(crate) fn rewrite_node(expr: &mut Expr, untyped_guard: bool) {
                             ],
                         },
                     )),
-                    method: crate::ident::Symbol::from("jsonable"),
+                    method: crate::ident::Symbol::from(encoder),
                     args: vec![r.clone()],
                     block: None,
                     parenthesized: true,
                 },
             );
             call.ty = Some(ty);
+            Some(call)
+        }
+        // `as_json` on any other receiver no static type answers, with
+        // or without its options: a `Data.define` member, an untyped
+        // reader, the element `&:as_json` binds over an untyped list.
+        // It may hold an object whose own `as_json` Rails calls, so it is
+        // `ActiveSupport::JSON.as_json`, which answers a Hash, an Array
+        // or a scalar as Rails' core_ext does and dispatches to the
+        // object's own method otherwise. Rewritten on every target: one
+        // that does not ship the helper refuses its constant, rather than
+        // keep a dynamic call it has nowhere to send.
+        ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+            if method.as_str() == "as_json" && args.len() <= 1 && open_json_receiver(r.ty.as_ref()) =>
+        {
+            let mut call_args = vec![r.clone()];
+            call_args.extend(args.iter().cloned());
+            let mut call = Expr::new(
+                expr.span,
+                ExprNode::Send {
+                    recv: Some(Expr::new(
+                        expr.span,
+                        ExprNode::Const {
+                            path: vec![
+                                crate::ident::Symbol::from("ActiveSupport"),
+                                crate::ident::Symbol::from("JSON"),
+                            ],
+                        },
+                    )),
+                    method: crate::ident::Symbol::from("as_json"),
+                    args: call_args,
+                    block: None,
+                    parenthesized: true,
+                },
+            );
+            call.ty = Some(Ty::Untyped);
             Some(call)
         }
         // ActiveSupport's deep transforms on a typed Hash, block kept:
