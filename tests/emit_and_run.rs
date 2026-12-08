@@ -105,6 +105,10 @@ mod time_tag;
 mod attribute_name_escape;
 #[path = "emit_and_run/multiparameter_params.rs"]
 mod multiparameter_params;
+#[path = "support/format_variant_to_param_app.rs"]
+mod format_variant_to_param_app;
+#[path = "emit_and_run/format_variant_to_param.rs"]
+mod format_variant_to_param;
 #[path = "emit_and_run/session_options_key.rs"]
 mod session_options_key;
 #[path = "emit_and_run/httpdate_from_now.rs"]
@@ -540,6 +544,10 @@ mod backticks;
 mod string_setbyte_contract;
 #[path = "emit_and_run/string_setbyte.rs"]
 mod string_setbyte;
+#[path = "support/string_remove.rs"]
+mod string_remove;
+#[path = "emit_and_run/string_remove.rs"]
+mod string_remove_runs;
 #[path = "support/json_params.rs"]
 mod json_params_contract;
 #[path = "emit_and_run/json_params.rs"]
@@ -16832,6 +16840,10 @@ end
 mod pagy;
 #[path = "emit_and_run/pagy9.rs"]
 mod pagy9;
+#[path = "support/preload_scope_order_app.rs"]
+mod preload_scope_order_app;
+#[path = "emit_and_run/preload_scope_order.rs"]
+mod preload_scope_order;
 #[path = "emit_and_run/yield_partial_render.rs"]
 mod yield_partial_render;
 #[path = "emit_and_run/string_bytes.rs"]
@@ -21176,6 +21188,63 @@ raise "block constant not on Object" unless Object.const_defined?(:ARTICLE_SUMMA
 fn a_qualified_data_define_file_runs_natively() {
     qualified_data_define_app()
         .run_spinel(QUALIFIED_DATA_DEFINE)
+        .assert_passes();
+}
+
+/// `STATES.each { |state| define_method(:"#{state}?") { … } }` in a
+/// `Data.define` block nested in a class: the loop reads the enclosing
+/// class's constant and defines one predicate per element on the Data class.
+fn data_define_method_loop_app() -> emit_and_run::Overlay {
+    emit_and_run::real_blog()
+        .write("app/models/preparation.rb", r##"class Preparation
+  STATES = %w[done running failed pending].freeze
+
+  Step = Data.define(:name, :state) do
+    STATES.each { |state| define_method(:"#{state}?") { self.state == state } }
+
+    def to_h
+      { "name" => name, "state" => state }
+    end
+  end
+
+  def self.step(name, state) = Step.new(name, state)
+end
+"##)
+        .write("app/controllers/data_probe_controller.rb", r#"class DataProbeController < ApplicationController
+  def index
+    step = Preparation.step("build", "running")
+    @running = step.running?
+    @done = step.done?
+    @hash = step.to_h
+  end
+end
+"#)
+}
+
+const DATA_DEFINE_METHOD_LOOP: &str = r#"
+step = Preparation.step("build", "running")
+raise "the matching predicate is false" unless step.running?
+raise "another predicate is true" if step.done? || step.failed? || step.pending?
+raise "a predicate is missing" unless %i[done? running? failed? pending?].all? { |name| step.respond_to?(name) }
+raise "pending lost" unless Preparation::Step.new("wait", "pending").pending?
+raise "the def beside the loop lost" unless step.to_h == { "name" => "build", "state" => "running" }
+puts "Data.define method loop passed"
+"#;
+
+#[test]
+fn a_constant_loop_in_a_data_define_block_defines_its_predicates() {
+    data_define_method_loop_app()
+        .run_ruby(&format!(r#"{DATA_DEFINE_METHOD_LOOP}
+raise "not a Data class" unless Preparation::Step.superclass == Data && Preparation::Step.members == [:name, :state]
+"#))
+        .assert_passes();
+}
+
+#[test]
+#[ignore = "requires the native Spinel compiler"]
+fn a_constant_loop_in_a_data_define_block_runs_natively() {
+    data_define_method_loop_app()
+        .run_spinel(DATA_DEFINE_METHOD_LOOP)
         .assert_passes();
 }
 

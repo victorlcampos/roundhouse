@@ -108,6 +108,10 @@ mod command_argument_parens_app;
 mod command_argument_parens;
 #[path = "support/helper_returned_tags_app.rs"]
 mod helper_returned_tags_app;
+#[path = "support/format_variant_to_param_app.rs"]
+mod format_variant_to_param_app;
+#[path = "spinel_toolchain/format_variant_to_param.rs"]
+mod format_variant_to_param;
 #[path = "spinel_toolchain/helper_returned_tags.rs"]
 mod helper_returned_tags;
 #[path = "support/extension_gem_package_app.rs"]
@@ -328,6 +332,10 @@ mod backticks;
 mod string_setbyte_contract;
 #[path = "spinel_toolchain/string_setbyte.rs"]
 mod string_setbyte;
+#[path = "support/string_remove.rs"]
+mod string_remove;
+#[path = "spinel_toolchain/string_remove.rs"]
+mod string_remove_native;
 #[path = "support/class_side_default.rs"]
 mod class_side_default_contract;
 #[path = "spinel_toolchain/class_side_default.rs"]
@@ -352,6 +360,10 @@ mod campfire_caches_contract;
 mod campfire_caches;
 #[path = "spinel_toolchain/ordinalize.rs"]
 mod ordinalize;
+#[path = "support/preload_scope_order_app.rs"]
+mod preload_scope_order_app;
+#[path = "spinel_toolchain/preload_scope_order.rs"]
+mod preload_scope_order;
 #[path = "spinel_toolchain/params_helper_no_permit.rs"]
 mod params_helper_no_permit;
 #[path = "spinel_toolchain/rails_parity.rs"]
