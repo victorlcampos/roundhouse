@@ -1,0 +1,63 @@
+name: Build Roundhouse + Spinel Linux/amd64 toolchain release
+
+on:
+  push:
+    branches: [ release-vquick-spinel-linux-amd64 ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      TAG: vquick-spinel-23prs
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc make pkg-config libjemalloc-dev libsqlite3-dev libssl-dev zlib1g-dev
+
+      - name: Build roundhouse (release, linux-x86_64)
+        run: |
+          cargo build --release --locked
+          strip target/release/roundhouse
+          ls -lh target/release/roundhouse
+          ldd target/release/roundhouse
+
+      - name: Build spinel (matz/spinel@17ffbb75, linux-x86_64)
+        run: |
+          git clone https://github.com/matz/spinel.git /tmp/spinel
+          cd /tmp/spinel
+          git checkout 17ffbb75
+          make -j"$(nproc)" all
+          ls -lh bin/spinel bin/spin
+
+      - name: Package toolchain tarball + SHA256SUMS
+        run: |
+          mkdir -p /tmp/pkg/bin /tmp/pkg/spinel
+          cp target/release/roundhouse /tmp/pkg/bin/roundhouse
+          rsync -a --exclude='.git' --exclude='/test' --exclude='/benchmark' /tmp/spinel/ /tmp/pkg/spinel/
+          tar -C /tmp/pkg -czf roundhouse-spinel-linux-amd64.tar.gz bin spinel
+          sha256sum roundhouse-spinel-linux-amd64.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          ls -lh roundhouse-spinel-linux-amd64.tar.gz
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete "$TAG" --yes || true
+          git tag -f "$TAG"
+          git push -f origin "$TAG"
+          gh release create "$TAG" \
+            roundhouse-spinel-linux-amd64.tar.gz \
+            SHA256SUMS \
+            --title "Roundhouse + Spinel Linux/amd64 toolchain ($TAG)" \
+            --notes "Built from victorlcampos/roundhouse@${{ github.sha }} (23 upstream PRs #2539-#2574) + matz/spinel@17ffbb75 on ubuntu-22.04 (glibc 2.35)."
