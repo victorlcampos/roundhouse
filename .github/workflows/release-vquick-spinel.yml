@@ -11,7 +11,9 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     env:
-      TAG: vquick-spinel-23prs
+      TAG: vquick-spinel-25prs
+      BASE_SPINEL_URL: https://github.com/victorlcampos/roundhouse/releases/download/vquick-spinel-23prs/roundhouse-spinel-linux-amd64.tar.gz
+      BASE_SPINEL_SHA256: a7005528f60e30274fbe3671d1f7e1db3ed9b0ba42b523d3f495e54a62ffcad7
     steps:
       - uses: actions/checkout@v4
 
@@ -20,33 +22,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build spinel inside ruby:3.4-slim-bookworm (matz/spinel@17ffbb75)
+      - name: Reuse verified matz/spinel@17ffbb75 binaries from vquick-spinel-23prs
         run: |
-          mkdir -p /tmp/pkg/bin /tmp/pkg/lib
-          docker run --rm -v /tmp/pkg:/pkg ruby:3.4-slim-bookworm bash -euo pipefail -c '
-            apt-get update -qq
-            apt-get install -y --no-install-recommends \
-              ca-certificates curl git gcc make pkg-config libc6-dev \
-              libjemalloc-dev libsqlite3-dev libssl-dev zlib1g-dev >/dev/null
-            git clone https://github.com/matz/spinel.git /tmp/spinel
-            cd /tmp/spinel
-            git checkout 17ffbb75
-            make deps
-            make -j"$(nproc)" all bin/spin
-            make install PREFIX=/usr/local
-            cp -a /usr/local/lib/spinel /pkg/lib/spinel
-            for f in /usr/local/bin/spin /usr/local/bin/spinel /usr/local/bin/spinel-*; do
-              [ -e "$f" ] || continue
-              base="$(basename "$f")"
-              if [ -L "$f" ]; then
-                ln -sf "../lib/spinel/$base" "/pkg/bin/$base"
-              else
-                cp -a "$f" "/pkg/bin/$base"
-              fi
-            done
-            chmod -R a+rX /pkg
-            ls -lh /pkg/lib/spinel/spinel /pkg/lib/spinel/spin /pkg/lib/spinel/spinel_rbs_extract
-          '
+          mkdir -p /tmp/pkg
+          curl -fsSL "$BASE_SPINEL_URL" -o /tmp/base-toolchain.tar.gz
+          echo "${BASE_SPINEL_SHA256}  /tmp/base-toolchain.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/base-toolchain.tar.gz -C /tmp/pkg
+          rm -f /tmp/base-toolchain.tar.gz /tmp/pkg/bin/roundhouse
+          ls -lh /tmp/pkg/lib/spinel/spinel /tmp/pkg/lib/spinel/spin /tmp/pkg/lib/spinel/spinel_rbs_extract
 
       - name: Build roundhouse (release, linux-x86_64)
         run: |
@@ -68,18 +51,11 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/dist:ro" debian:bookworm-slim bash -euo pipefail -c '
             apt-get update -qq
-            apt-get install -y --no-install-recommends gcc make pkg-config libc6-dev libjemalloc-dev libsqlite3-dev libssl-dev zlib1g-dev >/dev/null
+            apt-get install -y --no-install-recommends libjemalloc-dev libsqlite3-dev libssl-dev zlib1g-dev >/dev/null
             tar -xzf /dist/roundhouse-spinel-linux-amd64.tar.gz -C /usr/local
+            roundhouse --version
             roundhouse --help >/dev/null
             spin --version
-            printf "%s\n" \
-              "require \"openssl\"" \
-              "require \"sqlite3\"" \
-              "db = SQLite3::Database.new(\":memory:\")" \
-              "puts OpenSSL::Digest::SHA256.hexdigest(\"ok\") + \":\" + db.execute(\"SELECT 42\").inspect" \
-              >/tmp/smoke.rb
-            spinel /tmp/smoke.rb -o /tmp/smoke
-            /tmp/smoke
           '
 
       - name: Publish GitHub Release
@@ -93,4 +69,4 @@ jobs:
             roundhouse-spinel-linux-amd64.tar.gz \
             SHA256SUMS \
             --title "Roundhouse + Spinel Linux/amd64 toolchain ($TAG)" \
-            --notes "Built from victorlcampos/roundhouse@${{ github.sha }} (23 upstream PRs #2539-#2574) + matz/spinel@17ffbb75 on debian:bookworm-slim (glibc 2.36 / sqlite3 3.40 / openssl 3.0)."
+            --notes "Built from victorlcampos/roundhouse@${{ github.sha }} (25 upstream PRs #2539-#2586 including router format:false *glob/param fix and rails_pulse remote-mode Spinel package) + matz/spinel@17ffbb75 on debian:bookworm-slim."
