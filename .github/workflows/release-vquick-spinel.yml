@@ -18,11 +18,22 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - uses: Swatinem/rust-cache@v2
+
       - name: Install native build dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             gcc make pkg-config libjemalloc-dev libsqlite3-dev libssl-dev zlib1g-dev
+
+      - name: Build spinel (matz/spinel@17ffbb75, linux-x86_64)
+        run: |
+          git clone https://github.com/matz/spinel.git /tmp/spinel
+          cd /tmp/spinel
+          git checkout 17ffbb75
+          git submodule update --init --recursive
+          make -j"$(nproc)" all
+          ls -lh bin/spinel bin/spin
 
       - name: Build roundhouse (release, linux-x86_64)
         run: |
@@ -31,19 +42,11 @@ jobs:
           ls -lh target/release/roundhouse
           ldd target/release/roundhouse
 
-      - name: Build spinel (matz/spinel@17ffbb75, linux-x86_64)
-        run: |
-          git clone https://github.com/matz/spinel.git /tmp/spinel
-          cd /tmp/spinel
-          git checkout 17ffbb75
-          make -j"$(nproc)" all
-          ls -lh bin/spinel bin/spin
-
       - name: Package toolchain tarball + SHA256SUMS
         run: |
           mkdir -p /tmp/pkg/bin /tmp/pkg/spinel
           cp target/release/roundhouse /tmp/pkg/bin/roundhouse
-          rsync -a --exclude='.git' --exclude='/test' --exclude='/benchmark' /tmp/spinel/ /tmp/pkg/spinel/
+          rsync -a --exclude='/.git' --exclude='/test' --exclude='/benchmark' /tmp/spinel/ /tmp/pkg/spinel/
           tar -C /tmp/pkg -czf roundhouse-spinel-linux-amd64.tar.gz bin spinel
           sha256sum roundhouse-spinel-linux-amd64.tar.gz > SHA256SUMS
           cat SHA256SUMS
