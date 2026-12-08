@@ -1480,7 +1480,13 @@ fn every_runtime_method_body_concretely_typed() {
     // owner is the frame below it, so no owner list is kept. The frames
     // and the values read from them are untyped (+26 in
     // active_support_ext.rb).
-    const CEILING: usize = 1151;
+    // MEASURED 1153 on Request#filtered_parameters reading Rack env's
+    // `action_dispatch.parameter_filter` override (1151): `@env` holds
+    // untyped values by contract, so checking and copying an Array override
+    // into a fresh untyped Array adds two gradual sites (+2 in
+    // action_dispatch/request.rb). `get_header`, `set_header` and
+    // `delete_header` add none. The ceiling is the measure.
+    const CEILING: usize = 1153;
     assert!(
         total_gradual <= CEILING,
         "{total_gradual} Ty::Untyped sites exceeds ceiling of {CEILING}"
