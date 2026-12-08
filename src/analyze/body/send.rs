@@ -3220,7 +3220,7 @@ impl<'a> BodyTyper<'a> {
                 array_method(method, &elem, block_ret)
             }
             Some(Ty::Hash { key, value }) => hash_method(method, key, value, block_ret, args),
-            Some(Ty::Record { row }) => record_method(method, row, args),
+            Some(Ty::Record { row }) => record_method(method, row, block_ret, args),
             // A method the app adds by reopening `String` (campfire's
             // `all_emoji?`) answers where the builtin table has nothing.
             Some(Ty::Str) if method.as_str() == "bytes" && block_ret.is_some() => Ty::Str,
@@ -4201,6 +4201,7 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
 pub(super) fn record_method(
     method: &Symbol,
     row: &crate::ty::Row,
+    block_ret: Option<&Ty>,
     args: &[crate::expr::Expr],
 ) -> Ty {
     match method.as_str() {
@@ -4234,7 +4235,15 @@ pub(super) fn record_method(
         "length" | "size" | "count" => Ty::Int,
         "empty?" | "any?" => Ty::Bool,
         "keys" => Ty::Array { elem: std::sync::Arc::new(Ty::Sym) },
-        _ => unknown(),
+        _ => {
+            let key_ty = Ty::Union { variants: vec![Ty::Sym, Ty::Str].into() };
+            let val_ty = if row.fields.is_empty() {
+                Ty::Untyped
+            } else {
+                union_many(row.fields.values().cloned().collect())
+            };
+            hash_method(method, &key_ty, &val_ty, block_ret, args)
+        }
     }
 }
 
