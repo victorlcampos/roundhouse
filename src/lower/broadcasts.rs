@@ -166,6 +166,14 @@ pub fn app_broadcasts_live(app: &crate::app::App) -> bool {
     if app.models.iter().any(|m| !lower_broadcasts(m).is_empty()) {
         return true;
     }
+    // `broadcasts_refreshes(_to)` expands into commit hooks only when the
+    // model is lowered, after this question is asked of the body.
+    if app.models.iter().any(|m| {
+        m.body.iter().any(|item| matches!(item, ModelBodyItem::Unknown { expr, .. }
+            if crate::lower::model_to_library::broadcasts::claims_refreshes(expr, m)))
+    }) {
+        return true;
+    }
     let model_bodies = app.models.iter().flat_map(|m| {
         m.body.iter().filter_map(|item| match item {
             ModelBodyItem::Method { method, .. } => Some(&method.body),
@@ -180,7 +188,7 @@ pub fn app_broadcasts_live(app: &crate::app::App) -> bool {
 }
 
 /// True when `expr` — or anything under it — is a send to the
-/// `Broadcasts` module naming one of the four live actions.
+/// `Broadcasts` module naming one of the live actions.
 fn is_live_broadcast_call(expr: &Expr) -> bool {
     if let ExprNode::Send { recv: Some(recv), method, .. } = &*expr.node {
         let names_broadcasts = matches!(
@@ -193,7 +201,7 @@ fn is_live_broadcast_call(expr: &Expr) -> bool {
             })
         );
         if names_broadcasts
-            && matches!(method.as_str(), "append" | "prepend" | "replace" | "remove")
+            && matches!(method.as_str(), "append" | "prepend" | "replace" | "update" | "remove" | "refresh")
         {
             return true;
         }

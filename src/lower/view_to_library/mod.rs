@@ -2018,7 +2018,7 @@ pub(crate) fn insert_framework_stubs(
         ret: std::sync::Arc::new(Ty::Nil),
         effects: crate::effect::EffectSet::pure(),
     }));
-    for name in ["prepend", "replace", "remove", "append"] {
+    for name in ["prepend", "replace", "update", "remove", "append", "refresh"] {
         bc.class_methods.insert(Symbol::from(name), bc_sig.clone());
     }
     // `turbo_stream_fragment(action, target, html) -> String` — the
