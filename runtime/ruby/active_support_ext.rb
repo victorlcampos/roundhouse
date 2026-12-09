@@ -2171,6 +2171,11 @@ module ActiveSupport
   def self.local_time(y, mo, d, h, mi, s, nsec)
     zone = current_zone
     return Time.at(Time.local(y, mo, d, h, mi, s).to_i, nsec, :nsec) if zone.nil?
+    local_time_in(zone, y, mo, d, h, mi, s, nsec)
+  end
+
+  # The civil value read in `zone` (`TimeZone#local` names one; `local_time` the current one).
+  def self.local_time_in(zone, y, mo, d, h, mi, s, nsec)
     guess = Time.utc(y, mo, d, h, mi, s).to_i
     epoch = guess - zone.offset_at(guess - zone.offset_at(guess))
     present_in_zone(Time.at(epoch, nsec, :nsec), zone)
@@ -2389,6 +2394,13 @@ module ActiveSupport
     def now
       t = Time.now
       ActiveSupport.present_in_zone(t, @data)
+    end
+
+    # Rails' `TimeZone#local`: the civil time given, read in this zone
+    # (`ActiveSupport::TimeZone["Brasilia"].local(2026, 12, 9)` is midnight
+    # there), presented in it like `now`.
+    def local(year, month = 1, day = 1, hour = 0, min = 0, sec = 0)
+      ActiveSupport.local_time_in(@data, year, month, day, hour, min, sec, 0)
     end
 
     # Rails' `TimeZone#tzinfo` is the zone's TZInfo::Timezone; this

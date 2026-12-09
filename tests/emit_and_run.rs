@@ -86,6 +86,8 @@ mod form_builder_date_and_collection;
 mod turbo_frame_layout;
 #[path = "emit_and_run/time_zone_tzinfo.rs"]
 mod time_zone_tzinfo;
+#[path = "emit_and_run/time_zone_local.rs"]
+mod time_zone_local;
 
 #[path = "support/singleton_url_options_app.rs"]
 mod singleton_url_options_app;
