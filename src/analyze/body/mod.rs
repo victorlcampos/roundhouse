@@ -2544,6 +2544,16 @@ impl<'a> BodyTyper<'a> {
                 if guarded {
                     self.block_depth.set(self.block_depth.get() - 1);
                 }
+                // A rescue (and the ensure) can start at any point of the
+                // body, so a local the body assigns is visible there as
+                // what it was before the body — `nil` for one the body
+                // introduces — or any value the body gave it. Without
+                // this, aboard's `card = Card.find(…) … rescue => e;
+                // back(card, …)` read `card` as unknown, the only typed
+                // evidence for `back`'s parameter was a sibling
+                // `back(nil, …)`, and every `card&.id` in `back` failed
+                // as `no known method id on nil`.
+                let handler_ctx = handler_entry_ctx(ctx, body);
                 for rc in rescues.iter_mut() {
                     for c in rc.classes.iter_mut() {
                         self.analyze_expr(c, ctx);
@@ -2569,7 +2579,7 @@ impl<'a> BodyTyper<'a> {
                                 }
                             }
                         }
-                        let mut inner = ctx.clone();
+                        let mut inner = handler_ctx.clone();
                         inner.class_objects.remove(name);
                         inner.query_class_objects.remove(name);
                         inner.local_bindings.insert(
@@ -2582,13 +2592,13 @@ impl<'a> BodyTyper<'a> {
                         self.analyze_expr(&mut rc.body, &inner);
                         continue;
                     }
-                    self.analyze_expr(&mut rc.body, ctx);
+                    self.analyze_expr(&mut rc.body, &handler_ctx);
                 }
                 if let Some(e) = else_branch {
                     self.analyze_expr(e, ctx);
                 }
                 if let Some(e) = ensure {
-                    self.analyze_expr(e, ctx);
+                    self.analyze_expr(e, &handler_ctx);
                 }
                 // Ruby's value here is the ELSE branch when there is
                 // one (it runs on the no-exception path and its value
@@ -6364,6 +6374,60 @@ fn collect_var_assignments_into(expr: &Expr, out: &mut HashMap<Symbol, Ty>) {
         ExprNode::Lambda { .. } | ExprNode::Let { .. } => {}
         _ => {}
     }
+}
+
+/// The context a `rescue` or `ensure` of a `begin` whose `body` was
+/// typed under `ctx` starts in: each local the body assigns (outside
+/// blocks, whose locals are their own) is its type before the body —
+/// `nil` when the body introduces it — or any type the body assigned.
+/// A local whose assigned type is still unknown is left as it was.
+fn handler_entry_ctx(ctx: &Ctx, body: &Expr) -> Ctx {
+    fn walk(e: &Expr, out: &mut Vec<(Symbol, Option<Ty>)>) {
+        match &*e.node {
+            ExprNode::Assign { target: LValue::Var { name, .. }, value } => {
+                out.push((name.clone(), value.ty.clone()));
+            }
+            ExprNode::OpAssign { target: LValue::Var { name, .. }, .. } => {
+                out.push((name.clone(), e.ty.clone()));
+            }
+            ExprNode::MultiAssign { targets, .. } => {
+                for t in targets {
+                    if let LValue::Var { name, .. } = t {
+                        out.push((name.clone(), None));
+                    }
+                }
+            }
+            ExprNode::Lambda { .. } | ExprNode::Let { .. } => return,
+            _ => {}
+        }
+        e.node.for_each_child(&mut |c| walk(c, out));
+    }
+    let mut assigned = Vec::new();
+    walk(body, &mut assigned);
+    if assigned.is_empty() {
+        return ctx.clone();
+    }
+    let mut seen: HashMap<Symbol, Option<Ty>> = HashMap::default();
+    for (name, ty) in assigned {
+        let acc = seen.entry(name).or_insert_with(|| Some(Ty::Bottom));
+        *acc = match (acc.take(), ty) {
+            (Some(prev), Some(ty)) if !ty.mentions_unknown() => Some(union_of(prev, ty)),
+            _ => None,
+        };
+    }
+    let mut out = ctx.clone();
+    for (name, ty) in seen {
+        let Some(ty) = ty else { continue };
+        if matches!(ty, Ty::Bottom) || ctx.class_objects.contains(&name) {
+            continue;
+        }
+        let before = ctx.local_bindings.get(&name).cloned().unwrap_or(Ty::Nil);
+        if before.mentions_unknown() {
+            continue;
+        }
+        out.local_bindings.insert(name, union_of(before, ty));
+    }
+    out
 }
 
 pub(crate) fn union_of(a: Ty, b: Ty) -> Ty {
