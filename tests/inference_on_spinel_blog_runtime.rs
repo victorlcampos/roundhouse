@@ -763,8 +763,10 @@ fn untyped_subexpressions_baseline() {
     // and its argument (+2), vars on this RBS-less probe (all in
     // active_record/connection.rb); with connection.rbs the RBS-paired
     // gate stays fully typed.
-    // Both together: 1562 + 7 + 4.
-    const CEILING: usize = 1573;
+    // MEASURED 1577 on the merge of both (1562 + 7 + 4, and +4 more where
+    // the two touch the same rollback path, all in active_record/connection.rb);
+    // `runtime_src_integration` stays fully typed.
+    const CEILING: usize = 1577;
     assert!(
         existing_untyped <= CEILING && like_untyped <= LIKE_CEILING,
         "{} untyped sub-expressions on spinel-blog runtime — exceeds ledger: \
