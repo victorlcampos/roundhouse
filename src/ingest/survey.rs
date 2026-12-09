@@ -53,6 +53,21 @@ pub(super) fn without_recording<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
+/// Run `f`; `None` when it recorded a gap, which is then dropped: the caller reports a gap of its own in its place.
+pub(super) fn unless_recorded<T>(f: impl FnOnce() -> T) -> Option<T> {
+    let length = SURVEY_STATE.with(|s| s.borrow().as_ref().map(Vec::len));
+    let result = f();
+    let Some(length) = length else { return Some(result) };
+    let recorded = SURVEY_STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        let gaps = state.as_mut().expect("survey stays active");
+        let recorded = gaps.len() > length;
+        gaps.truncate(length);
+        recorded
+    });
+    (!recorded).then_some(result)
+}
+
 /// Run `f` as survey mode would, then put back the caller's mode and what it had recorded.
 pub(super) fn surveying<T>(f: impl FnOnce() -> T) -> T {
     let saved = SURVEY_STATE.with(|s| s.borrow_mut().replace(Vec::new()));

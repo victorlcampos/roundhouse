@@ -3182,7 +3182,7 @@ impl ClassConsts {
     /// folded String scalar as it is, an Integer as its digits (Ruby's
     /// `to_s`). A Symbol constant folds as a String scalar too, and
     /// interpolates as its name, as in Ruby.
-    fn text(&self, node: &Node<'_>) -> Option<String> {
+    pub(super) fn text(&self, node: &Node<'_>) -> Option<String> {
         if node.as_regular_expression_node().is_some() || node.as_interpolated_regular_expression_node().is_some() {
             return None;
         }
