@@ -82,6 +82,8 @@ mod inertia_runtime_props;
 mod form_builder_fields;
 #[path = "emit_and_run/time_zone_tzinfo.rs"]
 mod time_zone_tzinfo;
+#[path = "emit_and_run/class_side_new_initialize.rs"]
+mod class_side_new_initialize;
 
 #[path = "support/singleton_url_options_app.rs"]
 mod singleton_url_options_app;
