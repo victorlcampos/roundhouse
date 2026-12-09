@@ -95,4 +95,10 @@ export class Broadcasts {
   static remove(opts: BroadcastOpts): void {
     emit("remove", opts);
   }
+  // Turbo 8's page refresh (`broadcasts_refreshes`): the lowering passes
+  // an empty `target` and `html`, which the client's refresh action
+  // never reads.
+  static refresh(opts: BroadcastOpts): void {
+    emit("refresh", opts);
+  }
 }

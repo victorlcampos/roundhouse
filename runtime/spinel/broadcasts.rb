@@ -102,6 +102,14 @@ module Broadcasts
     Turbo::StreamsChannel.broadcast_remove_to(stream, target: target, attributes: attributes)
   end
 
+  # Turbo 8's page refresh (`broadcasts_refreshes`, `broadcast_refresh`).
+  # Same keywords as the actions above so every target's twin serves it;
+  # the lowering passes an empty `target` and `html`, and the fragment
+  # below names neither, as turbo-rails' `turbo_stream_refresh_tag` does.
+  def self.refresh(stream:, target:, html:, attributes: "")
+    record(action: :refresh, stream: stream, target: target, html: html, attributes: attributes)
+  end
+
   def self.record(action:, stream:, target:, html:, attributes: "")
     # `attributes` rides along so a reader can rebuild the EXACT
     # fragment this dispatched. `ActionCable::Server#pubsub` is that
@@ -142,6 +150,8 @@ module Broadcasts
   def self.turbo_stream_fragment(action, target, html, attributes = "")
     if action == "remove"
       %(<turbo-stream#{attributes} action="remove" target="#{target}"></turbo-stream>)
+    elsif action == "refresh"
+      %(<turbo-stream#{attributes} action="refresh"></turbo-stream>)
     else
       %(<turbo-stream#{attributes} action="#{action}" target="#{target}"><template>#{html}</template></turbo-stream>)
     end

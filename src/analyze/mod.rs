@@ -263,6 +263,8 @@ pub struct Analyzer {
     /// site is read off its body's stamped types, so a body no typing
     /// pass has rewritten since gives the same sites again.
     site_cache: Vec<OwnedSites>,
+    /// Each module included by exactly one class, to that class: whose instance a module body's `SelfInstance` is.
+    sole_includers: crate::det::HashMap<ClassId, ClassId>,
     /// The classes whose bodies a typing pass has rewritten since the
     /// last unification; `None` when a pass rewrote every body.
     retyped_since_unify: Option<crate::det::HashSet<ClassId>>,
@@ -957,6 +959,11 @@ impl Analyzer {
                 ("broadcast_replace_to", Ty::Nil),
                 ("broadcast_update_to", Ty::Nil),
                 ("broadcast_remove_to", Ty::Nil),
+                // The record's own page refresh, which
+                // `rewrite_channel_broadcast_calls` rewrites to
+                // `Broadcasts.refresh` on its `to_gid_param` stream.
+                ("broadcast_refresh", Ty::Nil),
+                ("broadcast_refresh_later", Ty::Nil),
             ] {
                 cls.instance_methods.entry(Symbol::from(name)).or_insert(ty);
             }
@@ -1568,6 +1575,7 @@ impl Analyzer {
             class_ivar_writes: None,
             class_object_params: Default::default(),
             site_cache: Vec::new(),
+            sole_includers: Default::default(),
             retyped_since_unify: None,
             settled_constants: None,
             surveys: BodySurveys::default(),
@@ -1674,6 +1682,7 @@ impl Analyzer {
         self.class_ivar_writes = class_ivar_writes(app);
         self.class_object_params = class_object_params(app, &self.classes);
         self.site_cache = Vec::new();
+        self.sole_includers = app.sole_includer_of_modules();
         self.retyped_since_unify = None;
         self.settled_constants = None;
         self.surveys = BodySurveys::default();
@@ -3655,6 +3664,13 @@ impl Analyzer {
                     extract_ivar_assignments_in(body, &mut ivars, &env);
                     ivars.retain(|_, v| !v.is_open());
                     if ivars.is_empty() {
+                        // A round that retypes the RHS open re-harvests nothing; skipping would leave the ancestor's `@leafable` where this class reads `@section`.
+                        if let (Some(owner), Some(prev)) =
+                            (chained_body_owners.get(name), chained_bindings.get_mut(name))
+                        {
+                            let from = ivar_set::IvarNameEnv { self_class: Some(*owner), ..env };
+                            ivar_set::carry_reflected_sets(body, &from, &env, prev);
+                        }
                         continue;
                     }
                     // An override calling `super` keeps the overridden
@@ -8004,6 +8020,21 @@ impl Analyzer {
                 if !recv_classes.is_empty() {
                     // Past a `*list` the positions are unknown: its elements land wherever its length puts them.
                     let spread = args.iter().position(|a| matches!(&*a.node, ExprNode::Splat { .. })).unwrap_or(args.len());
+                    // Not for a call on the caller's own self: there the callee's `SelfInstance` is the same object's class, which a subclass narrows.
+                    // Not the module itself: its methods run on an includer, and with several of them no one class is the caller.
+                    let callers_self = self_class
+                        .filter(|_| recv.as_ref().is_some_and(|r| !matches!(&*r.node, ExprNode::SelfRef)))
+                        .map(|id| match self.classes.get(id) {
+                            Some(info) if info.is_module => match self.sole_includers.get(id) {
+                                Some(host) => Ty::Class { id: host.clone(), args: Vec::new().into() },
+                                None => Ty::Var { var: NO_EVIDENCE },
+                            },
+                            _ => Ty::Class { id: id.clone(), args: Vec::new().into() },
+                        });
+                    let at_caller = |t: Ty| match &callers_self {
+                        Some(with) => t.subst_self(with),
+                        None => t,
+                    };
                     let arg_tys: Vec<Ty> = args
                         .iter()
                         .enumerate()
@@ -8012,7 +8043,7 @@ impl Analyzer {
                                 return Ty::Untyped;
                             }
                             let t = a.ty.clone().unwrap_or(Ty::Var { var: crate::ident::TyVar(0) });
-                            let t = class_object_arg_ty(a, t);
+                            let t = at_caller(class_object_arg_ty(a, t));
                             // Template call sites are evidence of what
                             // callers pass; an `Untyped` arg there
                             // (`errors_for f.object`) means the CALLER's
@@ -8049,7 +8080,7 @@ impl Analyzer {
                                         let t = v
                                             .ty
                                             .clone()
-                                            .map(|t| class_object_arg_ty(v, t))
+                                            .map(|t| at_caller(class_object_arg_ty(v, t)))
                                             .unwrap_or(Ty::Var { var: crate::ident::TyVar(0) });
                                         let t = if via_helper_index && matches!(t, Ty::Untyped) {
                                             Ty::Var { var: crate::ident::TyVar(0) }
@@ -8087,9 +8118,10 @@ impl Analyzer {
                     let (keys, splat) = match args.last().map(|a| &*a.node) {
                         Some(ExprNode::KeywordSplat { value }) => keyword_splat(value)
                             .map_or((keys, None), |(pairs, v)| {
+                                let v = at_caller(v);
                                 let joined = pairs
                                     .into_iter()
-                                    .map(|(k, t)| (k, union_of(t, v.clone())))
+                                    .map(|(k, t)| (k, union_of(at_caller(t), v.clone())))
                                     .collect();
                                 (joined, Some(v))
                             }),

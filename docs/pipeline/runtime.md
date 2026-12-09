@@ -2052,6 +2052,26 @@ evaluate, at run time) gets no wrapper, and each call to its
   destroy broadcast runs at once, as in Rails. An STI model's
   `broadcasts_to`, or one whose stream or `target:` isn't a String,
   stays inline with a `broadcast-later-inline` warning.
+- **Turbo page refreshes.** `broadcasts_refreshes`,
+  `broadcasts_refreshes_to` and a record's `broadcast_refresh` /
+  `broadcast_refresh_later` send `Broadcasts.refresh` on the stream
+  turbo-rails names (`model_name.plural` on create, the record's
+  `to_gid_param` otherwise, a nil association dropped from the name).
+  Two differences remain. The `_later` refresh runs inline, once per
+  commit, where turbo-rails debounces it through
+  `Turbo::Streams::BroadcastStreamJob`; Turbo 8's client debounces the
+  refreshes it receives. And the element carries no `request-id`,
+  because `Turbo.current_request_id` is not tracked, so the tab that
+  made the change refreshes as well. The ruby family writes Turbo's
+  `<turbo-stream action="refresh"></turbo-stream>`. A refresh that
+  streams to a record (every `broadcasts_refreshes`, and the record-side
+  calls) is an error on the other targets, whose models have no
+  `to_gid_param`; a refresh over literals runs there, and their
+  `Broadcasts` write the usual element with an empty `target` and
+  template, which the client's refresh action does not read. A
+  `broadcasts_refreshes_to` whose stream is a method that isn't a
+  `belongs_to`, or a lambda over more than `record`, one
+  `record.<belongs_to>` and literals, stays an error everywhere.
 - **Some argument types.** A job whose call sites pass a Hash, a Date,
   an untyped value, or nothing typed at all keeps its closure, with a
   `job-closure-fallback` warning naming the parameter. Lobsters'
@@ -4649,7 +4669,7 @@ rescue ran.
 
 **Why no existing gate sees it.** The ruby lane holds jobs
 (`enqueue_without_running`) and runs under Puma, so neither
-`campfire-suite` nor `scripts/campfire-e2e` ever drains a raising job on
+`app-suite` nor `scripts/campfire-e2e` ever drains a raising job on
 this server. `scripts/smoke campfire` DOES hit it, and stays green,
 because the only spec that posts a message is `test.fixme`.
 

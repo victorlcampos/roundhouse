@@ -171,6 +171,14 @@ fn calls(
         if recv.is_none() && name == "broadcasts_to" && crate::lower::broadcasts::claims_broadcasts_to(args) {
             continue;
         }
+        // `broadcasts_refreshes` / `broadcasts_refreshes_to` — claimed by
+        // model_to_library::broadcasts on the streams it can name.
+        if recv.is_none()
+            && matches!(name, "broadcasts_refreshes" | "broadcasts_refreshes_to")
+            && super::broadcasts::claims_refreshes(expr, model)
+        {
+            continue;
+        }
         // `typed_store` — claimed by lower::typed_store's shared
         // method synthesis (all targets).
         if recv.is_none() && name == "typed_store" {

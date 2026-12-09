@@ -166,6 +166,7 @@ pub fn analyze_and_lower_for(app: &mut App, target: crate::build_target::BuildTa
         if !matches!(target, crate::build_target::BuildTarget::Blog | crate::build_target::BuildTarget::Futamura) {
             found.extend(crate::lower::encrypts::refuse_non_ruby(app, target.as_str()));
         }
+        found.extend(crate::lower::model_to_library::broadcasts::refuse_record_refreshes(app, target.as_str()));
         found
     };
     if !target.parses_numericality_input() {

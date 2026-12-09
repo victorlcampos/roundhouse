@@ -96,6 +96,13 @@ impl Broadcasts {
         Self::record("remove", &attrs);
     }
 
+    /// Turbo 8's page refresh (`broadcasts_refreshes`): the lowering
+    /// passes an empty `target` and `html`, which the client's refresh
+    /// action never reads.
+    pub fn refresh(attrs: HashMap<String, Value>) {
+        Self::record("refresh", &attrs);
+    }
+
     fn record(action: &str, attrs: &HashMap<String, Value>) {
         let stream = attrs.get("stream").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let target = attrs.get("target").and_then(|v| v.as_str()).unwrap_or("").to_string();

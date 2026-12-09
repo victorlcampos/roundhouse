@@ -3313,7 +3313,7 @@ fn broadcasts_class_info() -> crate::analyze::ClassInfo {
         ret: std::sync::Arc::new(Ty::Nil),
         effects: crate::effect::EffectSet::pure(),
     }));
-    for name in ["prepend", "replace", "remove", "append"] {
+    for name in ["prepend", "replace", "update", "remove", "append", "refresh"] {
         info.class_methods.insert(Symbol::from(name), sig.clone());
         info.class_method_kinds.insert(Symbol::from(name), AccessorKind::Method);
     }

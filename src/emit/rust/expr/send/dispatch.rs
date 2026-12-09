@@ -102,7 +102,7 @@ pub(super) fn external_class_method_param_tys(
         // `Broadcasts::method(HashMap<String, Value>)` — the lowerer
         // emits kwargs as a HashMap; the runtime shim accepts that
         // shape and pulls named fields out.
-        ("Broadcasts", "append" | "prepend" | "replace" | "remove") => {
+        ("Broadcasts", "append" | "prepend" | "replace" | "update" | "remove" | "refresh") => {
             Some(vec![hash_str_untyped()])
         }
         // The broadcast-render bracket pair the broadcast lowerings
