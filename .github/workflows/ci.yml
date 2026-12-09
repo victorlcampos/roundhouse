@@ -601,7 +601,7 @@ jobs:
           packages: libvips42
       - name: Install gems used by emitted Ruby and Campfire harness tests
         run: |
-          gem install --no-document rails-html-sanitizer sqlite3 bcrypt rack ruby-vips markly faraday faraday-multipart faraday-retry retryable jwt rest-client elastic-apm webauthn
+          gem install --no-document rails-html-sanitizer sqlite3 bcrypt rack ruby-vips markly faraday faraday-multipart faraday-retry retryable jwt rest-client elastic-apm webauthn net-ssh ed25519 bcrypt_pbkdf
           # mocha: an emitted RSpec suite's rspec-mocks chains run through it (tests/emit_and_run/rspec_specs.rs).
           gem install --no-document mocha
           # The Rails the fixture locks (see generate-fixture), whole: the native Rails controls need
