@@ -161,6 +161,13 @@ pub(in crate::ingest) struct EnumConstants {
     /// [`Self::foreign_taint`] but for the names only an element read lets
     /// out (`label = CHANNELS.fetch(c)`): the names whose keys may change.
     foreign_key_taint: crate::det::HashSet<String>,
+    /// `(owner, LIST)` for each receiverless `send(kind, …)` in `owner`'s
+    /// body that a `raise … unless LIST.include?(kind)` guards
+    /// ([`super::send_guarded_by_constant_list`]): no reflection when
+    /// `owner::LIST` folds, once every source is recorded, to names that
+    /// cannot reach a constant; otherwise `owner` is reflected, as an
+    /// unguarded one is. Settled in `finish`.
+    guarded_sends: Vec<(String, String)>,
     snapshot_taint: crate::det::HashSet<String>,
     snapshot_aliases: Vec<(String, String)>,
     snapshot_derived: Vec<(String, String)>,
