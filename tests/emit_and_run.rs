@@ -80,6 +80,10 @@ mod session_cookie_key;
 mod inertia_runtime_props;
 #[path = "emit_and_run/form_builder_fields.rs"]
 mod form_builder_fields;
+#[path = "emit_and_run/form_builder_date_and_collection.rs"]
+mod form_builder_date_and_collection;
+#[path = "emit_and_run/turbo_frame_layout.rs"]
+mod turbo_frame_layout;
 #[path = "emit_and_run/time_zone_tzinfo.rs"]
 mod time_zone_tzinfo;
 
@@ -22023,6 +22027,8 @@ mod validates_rule_gaps;
 
 #[path = "emit_and_run/render_partial_block.rs"]
 mod render_partial_block;
+#[path = "emit_and_run/partial_request_local.rs"]
+mod partial_request_local;
 
 #[path = "emit_and_run/python_route_format.rs"]
 mod python_route_format;

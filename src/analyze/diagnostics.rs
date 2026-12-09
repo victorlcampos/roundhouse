@@ -91,7 +91,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                 format!("`form.{}` is {}'s own method, which runs on Rails' FormBuilder at request time, carried by the Ruby family's runtime only", method.as_str(), id.0.as_str()),
             ));
         }
-        if let ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
+        if let ExprNode::Send { recv: Some(r), method, args, block, .. } = &*expr.node
             && !expr.span.is_synthetic()
             && let Some(Ty::Class { id, .. }) = &r.ty
             // A builder subclass's stock fields are expanded as the base's; its own methods are reported above.
@@ -110,7 +110,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                     None,
                     "form builder method",
                     format!(
-                        "`form.{m}` has no lowering (the form lowering expands label, text_field, text_area, password_field, hidden_field, email_field, url_field, number_field, range_field, search_field, telephone_field/phone_field, color_field, datetime_local_field, check_box, radio_button, select, file_field, rich_text_area, button, submit and fields_for), so the call reaches no method at render"
+                        "`form.{m}` has no lowering (the form lowering expands label, text_field, text_area, password_field, hidden_field, email_field, url_field, number_field, range_field, search_field, telephone_field/phone_field, color_field, datetime_local_field, date_field, check_box, collection_check_boxes, radio_button, select, file_field, rich_text_area, button, submit and fields_for), so the call reaches no method at render"
                     ),
                 ));
             } else if let Some(opt) = rewritten_option(m, args) {
@@ -131,6 +131,24 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
                     "form builder field",
                     format!("`form.datetime_local_field`: {reason}"),
                 ));
+            } else if matches!(m, "collection_check_boxes" | "collection_checkboxes")
+                && let Some(reason) = crate::lower::collection_check_boxes_gap(args, block.as_ref())
+            {
+                out.push(Diagnostic::unsupported(
+                    expr.span,
+                    None,
+                    "form builder field",
+                    format!("`form.{m}`: {reason}"),
+                ));
+            } else if m == "date_field"
+                && let Some(reason) = date_field_refusal(app, r.ty.as_ref(), args)
+            {
+                out.push(Diagnostic::unsupported(
+                    expr.span,
+                    None,
+                    "form builder field",
+                    format!("`form.date_field`: {reason}"),
+                ));
             }
         }
         expr.node.for_each_child(&mut |child| visit(app, overrides, child, out));
@@ -145,6 +163,7 @@ fn unlowered_form_builder_calls(app: &App) -> Vec<Diagnostic> {
             "number_field" | "range_field" => &["in", "within"],
             "search_field" => &["autosave", "onsearch"],
             "datetime_local_field" => &["min", "max", "include_seconds"],
+            "date_field" => &["min", "max"],
             _ => return None,
         };
         let (_, opts) = crate::lower::classify_form_builder_args(args);
@@ -344,6 +363,23 @@ fn datetime_local_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Opt
     }
 }
 
+/// Why the lowering can't write Rails' value for a `date_field`
+/// (`Tags::DateField`): a `value:` that is neither a String nor a Date, or
+/// no `value:` and a field whose column the lowering doesn't format, as
+/// `datetime_local_refusal` judges it.
+fn date_field_refusal(app: &App, builder: Option<&Ty>, args: &[Expr]) -> Option<String> {
+    let (_, opts) = crate::lower::classify_form_builder_args(args);
+    let value = opts.unwrap_or_default().iter().find_map(|(k, v)| {
+        matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == "value").then_some(v)
+    });
+    match value {
+        Some(v) => crate::lower::date_field_value(v).is_none().then(|| {
+            "a `value:` that is neither a String nor a Date is formatted by Rails at render, which the lowering doesn't model".to_string()
+        }),
+        None => datetime_local_refusal(app, builder, args),
+    }
+}
+
 /// The `form.datetime_local_field` calls whose value is a datetime or
 /// date column's, read from the record (no `value:`): what
 /// `ViewHelpers.datetime_local_value_attr` formats from the column's
@@ -353,7 +389,7 @@ pub(crate) fn datetime_local_time_reads(app: &App) -> Vec<crate::span::Span> {
     fn visit(app: &App, expr: &Expr, out: &mut Vec<crate::span::Span>) {
         if let ExprNode::Send { recv: Some(r), method, args, .. } = &*expr.node
             && !expr.span.is_synthetic()
-            && method.as_str() == "datetime_local_field"
+            && matches!(method.as_str(), "datetime_local_field" | "date_field")
             && let Some(Ty::Class { id, args: model, .. }) = &r.ty
             && id.0.as_str() == "ActionView::Helpers::FormBuilder"
         {
@@ -509,6 +545,17 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
             *count += if conditions == 0 && agree { bodies[0] } else { 2 };
             return;
         }
+        // An `if` runs one branch, so it yields as often as the branch
+        // that yields more (a yield in its condition runs every time).
+        if let ExprNode::If { cond, then_branch, else_branch } = &*e.node {
+            let mut conditions = 0;
+            yields(cond, nested, &mut conditions, in_block);
+            let (mut then_n, mut else_n) = (0, 0);
+            yields(then_branch, nested, &mut then_n, in_block);
+            yields(else_branch, nested, &mut else_n, in_block);
+            *count += if conditions == 0 { then_n.max(else_n) } else { 2 };
+            return;
+        }
         let iterates = match &*e.node {
             ExprNode::While { .. } => true,
             ExprNode::Send { method, block: Some(_), .. } => matches!(
@@ -547,18 +594,24 @@ fn unmodeled_block_renders(app: &App) -> Vec<Diagnostic> {
         };
         let full = format!("{dir}/_{base}");
         let partial = app.views.iter().find(|v| v.name.as_str() == full)?;
-        if partial.strict_locals.is_some() {
-            return Some("the partial declares strict locals, and the yielded body would take its first local's slot");
-        }
         let (mut count, mut in_block) = (0, false);
         yields(&partial.body, false, &mut count, &mut in_block);
         if count != 1 || in_block {
             return Some("the partial does not yield exactly once at its top level; Rails runs the block at each `yield`, which a captured string doesn't");
         }
         // The lowering's own answer (its effective record local, every
-        // format of the partial): a partial outside it reads that local.
+        // format of the partial): a partial outside it keeps its record
+        // (it reads it, or declares strict locals) and takes the captured
+        // body by name (`lower::view_to_library::YIELD_BODY`).
         let Some(record) = carrying.get(partial.name.as_str()) else {
-            return Some("the partial's yielded body rides its record local, which this partial (or another format of it) also reads");
+            let declares = |p: &crate::dialect::View| {
+                p.strict_locals.iter().flatten().any(|l| l.name.as_str() == crate::lower::view_to_library::YIELD_BODY)
+                    || crate::lower::view_to_library::reads_local(&p.body, crate::lower::view_to_library::YIELD_BODY)
+            };
+            if declares(partial) {
+                return Some("the partial has its own `yield_body` local, the name a block render passes the captured body in");
+            }
+            return None;
         };
         let passed = locals.is_some_and(|ls| {
             ls.iter().any(|(k, _)| matches!(&*k.node, ExprNode::Lit { value: crate::expr::Literal::Sym { value } } if value.as_str() == record.as_str()))

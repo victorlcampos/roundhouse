@@ -1870,7 +1870,7 @@ pub use view::{
     classify_class_value, classify_errors_field_predicate, classify_form_builder_args,
     classify_form_builder_method, classify_nested_form_child, classify_nested_url_element,
     classify_render_partial, classify_turbo_stream_call, classify_view_helper,
-    classify_view_url_arg, ClassValueShape,
+    classify_view_url_arg, collection_check_boxes_gap, date_field_value, ClassValueShape, DateFieldValue,
     ErrorsFieldPredicate, FormBuilderMethod, NestedFormChild, NestedUrlElement, RenderPartial,
     ViewHelperKind, ViewUrlArg,
 };
