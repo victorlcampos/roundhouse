@@ -106,6 +106,318 @@ pub(super) fn push_broadcasts_methods(
         fold_into_or_push(methods, model, "after_update_commit", update_call);
         fold_into_or_push(methods, model, "after_destroy_commit", destroy_call);
     }
+    for item in &model.body {
+        let ModelBodyItem::Unknown { expr, .. } = item else { continue };
+        let Some(hooks) = refresh_hooks(expr, model) else { continue };
+        for (hook, call) in hooks {
+            fold_into_or_push(methods, model, hook, call);
+        }
+    }
+}
+
+/// Whether `expr` is a `broadcasts_refreshes` / `broadcasts_refreshes_to`
+/// declaration this pass expands (`unclaimed` asks before reporting it).
+pub(crate) fn claims_refreshes(expr: &Expr, model: &Model) -> bool {
+    refresh_hooks(expr, model).is_some()
+}
+
+/// `broadcasts_refreshes` / `broadcasts_refreshes_to` → the commit hooks
+/// turbo-rails 2.0 installs, each sending a page-refresh stream action:
+///
+/// ```text
+/// def broadcasts_refreshes_to(stream)
+///   after_commit -> { broadcast_refresh_later_to(stream.try(:call, self) || send(stream)) }
+/// end
+///
+/// def broadcasts_refreshes(stream = model_name.plural)
+///   after_create_commit  -> { broadcast_refresh_later_to(stream) }
+///   after_update_commit  -> { broadcast_refresh_later }
+///   after_destroy_commit -> { broadcast_refresh }
+/// end
+/// ```
+///
+/// Each hook calls `Broadcasts.refresh` ([`refresh_call`]) with the
+/// stream name `stream_name_from` computes: a record streamable is its
+/// `to_gid_param`, a literal is itself, parts are joined by `:`, and a nil
+/// part is dropped (`broadcast_stream_to`'s `compact_blank!`), so a nil
+/// association with no other part broadcasts nothing. Two differences
+/// from turbo-rails are ledgered in docs/pipeline/runtime.md: the
+/// `_later` broadcast runs inline instead of through the debounced job,
+/// and the fragment carries no `request-id` (`Turbo.current_request_id`
+/// is not tracked), so the tab that made the change refreshes as well.
+///
+/// A form whose stream this can't name (a method that is not a
+/// `belongs_to`, a lambda over anything but `record`,
+/// `record.<belongs_to>` and literals) returns `None` and stays reported
+/// as unclaimed.
+fn refresh_hooks(expr: &Expr, model: &Model) -> Option<Vec<(&'static str, Expr)>> {
+    let ExprNode::Send { recv: None, method, args, block: None, .. } = &*expr.node else {
+        return None;
+    };
+    match method.as_str() {
+        "broadcasts_refreshes" => {
+            let created = match args.as_slice() {
+                // `model_name.plural` of a namespaced model keeps the
+                // namespace (`admin_posts`); not spelled here.
+                [] if model.name.0.as_str().contains("::") => return None,
+                [] => crate::naming::pluralize_snake(model.name.0.as_str()),
+                [arg] => literal_text(arg).filter(|s| !s.is_empty())?,
+                _ => return None,
+            };
+            let own = || {
+                refresh_call(crate::lower::broadcasts::stream_name(&[
+                    crate::lower::broadcasts::Streamable::Record { record: self_ref() },
+                ]))
+            };
+            let mut on_create = refresh_call(lit_str(created));
+            let mut on_update = own();
+            let mut on_destroy = own();
+            for call in [&mut on_create, &mut on_update, &mut on_destroy] {
+                call.inherit_span(expr.span);
+            }
+            Some(vec![
+                ("after_create_commit", on_create),
+                ("after_update_commit", on_update),
+                ("after_destroy_commit", on_destroy),
+            ])
+        }
+        "broadcasts_refreshes_to" => {
+            let [stream] = args.as_slice() else { return None };
+            let parts = refresh_streamables(stream, model)?;
+            let mut call = guarded_refresh(&parts)?;
+            call.inherit_span(expr.span);
+            // `after_commit` with no `on:` runs on create, update and destroy.
+            Some(vec![
+                ("after_create_commit", call.clone()),
+                ("after_update_commit", call.clone()),
+                ("after_destroy_commit", call),
+            ])
+        }
+        _ => None,
+    }
+}
+
+/// One error per page refresh that names a record's stream, on a target
+/// outside the Ruby family. The stream is the record's `to_gid_param`,
+/// which only the Ruby family's models define (see `lower::broadcasts::
+/// stream_name` on GlobalID's reach), so the expansion would call a
+/// method the target's model does not have. A refresh over literals
+/// alone runs there and is not reported.
+pub(crate) fn refuse_record_refreshes(app: &crate::app::App, target: &str) -> Vec<crate::diagnostic::Diagnostic> {
+    let refuse = |span: Span, construct: &str, owner: &str| {
+        crate::diagnostic::Diagnostic::unsupported(
+            span,
+            Some(Symbol::from(target)),
+            construct,
+            format!(
+                "the page refresh in `{owner}` streams to a record's GlobalID, which only the Ruby family's models \
+                 mint, so it would broadcast to a stream nobody subscribes to"
+            ),
+        )
+    };
+    let mut out = Vec::new();
+    for model in &app.models {
+        for item in &model.body {
+            match item {
+                ModelBodyItem::Unknown { expr, .. } => {
+                    let ExprNode::Send { method, args, .. } = &*expr.node else { continue };
+                    let names_record = match method.as_str() {
+                        "broadcasts_refreshes" => true,
+                        "broadcasts_refreshes_to" => args.first().and_then(|a| refresh_streamables(a, model)).is_some_and(
+                            |parts| parts.iter().any(|p| !matches!(p, RefreshPart::Literal(_))),
+                        ),
+                        _ => false,
+                    };
+                    if names_record && claims_refreshes(expr, model) {
+                        out.push(refuse(expr.span, method.as_str(), model.name.0.as_str()));
+                    }
+                }
+                ModelBodyItem::Method { method, .. } => {
+                    record_side_refreshes(&method.body, &mut |span, name| {
+                        out.push(refuse(span, name, model.name.0.as_str()))
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    for lc in &app.library_classes {
+        for method in &lc.methods {
+            record_side_refreshes(&method.body, &mut |span, name| out.push(refuse(span, name, lc.name.0.as_str())));
+        }
+    }
+    for controller in &app.controllers {
+        for item in &controller.body {
+            if let crate::dialect::ControllerBodyItem::Action { action, .. } = item {
+                record_side_refreshes(&action.body, &mut |span, name| {
+                    out.push(refuse(span, name, controller.name.0.as_str()))
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Each `record.broadcast_refresh` / `record.broadcast_refresh_later` the
+/// channel pass rewrites, by span and name.
+fn record_side_refreshes(expr: &Expr, found: &mut dyn FnMut(Span, &str)) {
+    if let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node {
+        if matches!(method.as_str(), "broadcast_refresh" | "broadcast_refresh_later")
+            && args.is_empty()
+            && !matches!(&*recv.node, ExprNode::Const { .. })
+        {
+            found(expr.span, method.as_str());
+        }
+    }
+    expr.node.for_each_child(&mut |child| record_side_refreshes(child, found));
+}
+
+/// One part of a refresh stream: a literal, the record itself, or one of
+/// its `belongs_to` associations (which may be nil).
+enum RefreshPart {
+    Literal(String),
+    SelfRecord,
+    Association(Symbol),
+}
+
+/// The streamables `broadcasts_refreshes_to`'s argument names: a symbol
+/// is `send(stream)` (taken when it names a `belongs_to`), a lambda is
+/// called with the record (taken when its body is one part, or an array
+/// literal of parts, over its one parameter).
+fn refresh_streamables(stream: &Expr, model: &Model) -> Option<Vec<RefreshPart>> {
+    let belongs_to = |name: &Symbol| {
+        model
+            .associations()
+            .any(|a| matches!(a, Association::BelongsTo { name: n, .. } if n == name))
+    };
+    match &*stream.node {
+        ExprNode::Lit { value: Literal::Sym { value } } if belongs_to(value) => {
+            Some(vec![RefreshPart::Association(value.clone())])
+        }
+        ExprNode::Lambda { params, extra_params, body, .. } if extra_params.is_empty() => {
+            let [param] = params.as_slice() else { return None };
+            let elements = match &*body.node {
+                ExprNode::Array { elements, .. } => elements.clone(),
+                ExprNode::Seq { exprs } if exprs.len() == 1 => match &*exprs[0].node {
+                    ExprNode::Array { elements, .. } => elements.clone(),
+                    _ => vec![exprs[0].clone()],
+                },
+                _ => vec![body.clone()],
+            };
+            let mut parts = Vec::with_capacity(elements.len());
+            for element in &elements {
+                let part = match &*element.node {
+                    ExprNode::Var { name, .. } if name == param => RefreshPart::SelfRecord,
+                    ExprNode::Send { recv: Some(recv), method, args, block: None, .. }
+                        if args.is_empty() && belongs_to(method) =>
+                    {
+                        let ExprNode::Var { name, .. } = &*recv.node else { return None };
+                        if name != param {
+                            return None;
+                        }
+                        RefreshPart::Association(method.clone())
+                    }
+                    _ => RefreshPart::Literal(literal_text(element).filter(|s| !s.is_empty())?),
+                };
+                parts.push(part);
+            }
+            Some(parts)
+        }
+        _ => None,
+    }
+}
+
+/// The refresh for `parts`, reading the (at most one) association once.
+/// A nil association drops out of the name as `compact_blank!` drops it;
+/// with nothing left, nothing is broadcast.
+fn guarded_refresh(parts: &[RefreshPart]) -> Option<Expr> {
+    use crate::lower::broadcasts::{stream_name, Streamable};
+    let associations: Vec<&Symbol> = parts
+        .iter()
+        .filter_map(|p| match p {
+            RefreshPart::Association(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    if associations.len() > 1 || parts.is_empty() {
+        return None;
+    }
+    let name_with = |with_owner: bool| -> Option<Expr> {
+        let streamables: Vec<Streamable> = parts
+            .iter()
+            .filter_map(|p| match p {
+                RefreshPart::Literal(text) => Some(Streamable::Literal(text.clone())),
+                RefreshPart::SelfRecord => Some(Streamable::Record { record: self_ref() }),
+                RefreshPart::Association(_) if with_owner => {
+                    Some(Streamable::Record { record: var_ref(owner_local()) })
+                }
+                RefreshPart::Association(_) => None,
+            })
+            .collect();
+        (!streamables.is_empty()).then(|| stream_name(&streamables))
+    };
+    let Some(association) = associations.first() else {
+        return Some(refresh_call(name_with(false)?));
+    };
+    let bind = Expr::new(
+        Span::synthetic(),
+        ExprNode::Assign {
+            target: LValue::Var { id: VarId(0), name: owner_local() },
+            value: Expr::new(
+                Span::synthetic(),
+                ExprNode::Send {
+                    recv: None,
+                    method: (*association).clone(),
+                    args: vec![],
+                    block: None,
+                    parenthesized: false,
+                },
+            ),
+        },
+    );
+    let is_nil = Expr::new(
+        Span::synthetic(),
+        ExprNode::Send {
+            recv: Some(var_ref(owner_local())),
+            method: Symbol::from("nil?"),
+            args: vec![],
+            block: None,
+            parenthesized: false,
+        },
+    );
+    let without = name_with(false).map(refresh_call).unwrap_or_else(nil_lit);
+    let with = refresh_call(name_with(true)?);
+    let branch = Expr::new(
+        Span::synthetic(),
+        ExprNode::If { cond: is_nil, then_branch: without, else_branch: with },
+    );
+    Some(Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![bind, branch] }))
+}
+
+/// `Broadcasts.refresh(stream: <stream>, target: "", html: "")` — the
+/// same kwargs every other action takes, so each target's `Broadcasts`
+/// serves it with the one `record` it already has. A refresh names no
+/// target and carries no template; the ruby family writes Turbo's exact
+/// `<turbo-stream action="refresh">` element for it.
+fn refresh_call(stream: Expr) -> Expr {
+    let entries = vec![
+        (lit_sym(Symbol::from("stream")), stream),
+        (lit_sym(Symbol::from("target")), lit_str(String::new())),
+        (lit_sym(Symbol::from("html")), lit_str(String::new())),
+    ];
+    Expr::new(
+        Span::synthetic(),
+        ExprNode::Send {
+            recv: Some(Expr::new(
+                Span::synthetic(),
+                ExprNode::Const { path: vec![Symbol::from("Broadcasts")] },
+            )),
+            method: Symbol::from(BroadcastAct::Refresh.method_name()),
+            args: vec![Expr::new(Span::synthetic(), ExprNode::Hash { entries, kwargs: true })],
+            block: None,
+            parenthesized: true,
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -117,6 +429,8 @@ enum BroadcastAct {
     // replaces the element itself; both carry html.
     Update,
     Remove,
+    // Turbo 8's page refresh: no target, no template.
+    Refresh,
 }
 
 impl BroadcastAct {
@@ -127,6 +441,7 @@ impl BroadcastAct {
             Self::Replace => "replace",
             Self::Update => "update",
             Self::Remove => "remove",
+            Self::Refresh => "refresh",
         }
     }
 }
@@ -398,6 +713,20 @@ fn try_rewrite_channel_call(expr: &Expr) -> Option<Expr> {
     let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else {
         return None;
     };
+    // `record.broadcast_refresh` / `record.broadcast_refresh_later` —
+    // turbo-rails' `broadcast_refresh_to(self)` and its `_later` twin
+    // (run inline, see `refresh_hooks`): the record's own stream, named
+    // by its `to_gid_param`. The receiver is read once, as Ruby reads it.
+    if matches!(method.as_str(), "broadcast_refresh" | "broadcast_refresh_later")
+        && args.is_empty()
+        && !matches!(&*recv.node, ExprNode::Const { .. })
+    {
+        let mut call = refresh_call(crate::lower::broadcasts::stream_name(&[
+            crate::lower::broadcasts::Streamable::Record { record: recv.clone() },
+        ]));
+        call.inherit_span(expr.span);
+        return Some(call);
+    }
     let ExprNode::Const { path } = &*recv.node else { return None };
     let written = path.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("::");
     if written != "Turbo::StreamsChannel" {

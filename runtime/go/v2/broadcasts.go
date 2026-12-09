@@ -74,6 +74,12 @@ func Broadcasts_update(attrs map[string]interface{}) {
 	recordBroadcast("update", attrs)
 }
 
+// Broadcasts_refresh is Turbo 8's page refresh; the lowering passes an
+// empty target and html.
+func Broadcasts_refresh(attrs map[string]interface{}) {
+	recordBroadcast("refresh", attrs)
+}
+
 func Broadcasts_remove(attrs map[string]interface{}) {
 	recordBroadcast("remove", attrs)
 }

@@ -30,6 +30,8 @@ object Broadcasts {
     fun replace(opts: MutableMap<String, Any?>) = record("replace", opts)
     fun update(opts: MutableMap<String, Any?>) = record("update", opts)
     fun remove(opts: MutableMap<String, Any?>) = record("remove", opts)
+    // Turbo 8's page refresh; the lowering passes an empty target and html.
+    fun refresh(opts: MutableMap<String, Any?>) = record("refresh", opts)
 
     private fun record(action: String, opts: MutableMap<String, Any?>) {
         val stream = opts["stream"] as? String ?: return

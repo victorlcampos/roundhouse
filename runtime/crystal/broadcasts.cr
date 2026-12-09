@@ -51,6 +51,11 @@ module Broadcasts
     record("update", stream, target, html, attributes)
   end
 
+  # Turbo 8's page refresh; the lowering passes an empty target and html.
+  def self.refresh(*, stream : String, target : String, html : String, attributes : String = "") : Nil
+    record("refresh", stream, target, html, attributes)
+  end
+
   def self.remove(*, stream : String, target : String, attributes : String = "") : Nil
     record("remove", stream, target, "", attributes)
   end

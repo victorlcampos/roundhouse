@@ -165,6 +165,8 @@ mod date_calendar_duration;
 mod interval_columns;
 #[path = "emit_and_run/branch_local_join.rs"]
 mod branch_local_join;
+#[path = "emit_and_run/broadcasts_refreshes.rs"]
+mod broadcasts_refreshes;
 #[path = "emit_and_run/utc_zone_time.rs"]
 mod utc_zone_time;
 #[path = "emit_and_run/model_body_unknown_call.rs"]
