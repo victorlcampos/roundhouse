@@ -10,6 +10,10 @@ use std::path::PathBuf;
 const DURATION: &str = r##"class StepDuration < Data.define(:column, :count, :average)
   MIN_SAMPLE = 3
 
+  def self.for_columns(columns)
+    columns.to_h { |column| [column, of(column, [1.0, 2.0, 3.0])] }
+  end
+
   def self.of(column, values)
     return new(column: column, count: 0, average: nil) if values.empty?
 
@@ -19,6 +23,16 @@ const DURATION: &str = r##"class StepDuration < Data.define(:column, :count, :av
   def sufficient? = count >= MIN_SAMPLE
 
   def label = "#{column}: #{count}"
+end
+
+# A caller outside the class: the inherited `new` and `with` build a
+# StepDuration, so the subclass's own methods dispatch on what they answer.
+class StepAlert
+  def self.alert?(values) = StepDuration.of(:review, values).sufficient?
+  def self.relabel(values) = StepDuration.of(:review, values).with(count: 9).label
+  def self.sentence(duration) = duration.sufficient? ? duration.label : "-"
+  def self.fresh = sentence(StepDuration.new(column: :review, count: 4, average: 1.0))
+  def self.first_sufficient?(columns) = StepDuration.for_columns(columns).fetch(columns.first).sufficient?
 end
 "##;
 
@@ -60,6 +74,22 @@ fn a_data_define_superclass_keeps_the_class_a_data_class() {
         assert!(ruby.contains("def sufficient?"), "{path}: {ruby}");
         assert!(ruby.contains("MIN_SAMPLE"), "{path}: {ruby}");
     }
+}
+
+/// A helper's parameter typed from a view that passes `StepDuration.new(…)`:
+/// the inherited `new` builds the subclass, not the generated record
+/// (`StepDurationData`), so the subclass's own methods dispatch on it.
+#[test]
+fn an_inherited_new_answers_the_subclass() {
+    let helper = "module DurationsHelper\n  def sentence(duration)\n    return \"#{duration.count} of #{StepDuration::MIN_SAMPLE}\" unless duration.sufficient?\n\n    duration.label\n  end\nend\n";
+    let view = "<%= sentence(StepDuration.new(column: \"build\", count: 3, average: 2.0)) %>\n";
+    let mut app = ingest(&[
+        ("app/models/step_duration.rb", DURATION),
+        ("app/helpers/durations_helper.rb", helper),
+        ("app/views/durations/index.html.erb", view),
+    ]);
+    let diagnostics = errors(&mut app);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 /// Writes the emitted library to a scratch directory, requires every
@@ -109,7 +139,11 @@ fn the_emitted_data_subclass_runs_on_ruby() {
          raise 'with' unless b.with(count: 5).sufficient?\n\
          raise 'eq' unless StepDuration.new(column: \"x\", count: 1, average: nil) == b\n\
          raise 'data' unless StepDuration.ancestors.include?(Data) && StepDuration.members == [:column, :count, :average]\n\
-         raise 'const' unless StepDuration::MIN_SAMPLE == 3\n",
+         raise 'const' unless StepDuration::MIN_SAMPLE == 3\n\
+         raise 'alert' unless StepAlert.alert?([1.0, 2.0, 3.0]) && !StepAlert.alert?([])\n\
+         raise 'relabel' unless StepAlert.relabel([1.0]) == \"review: 9\"\n\
+         raise 'fresh' unless StepAlert.fresh == \"review: 4\"\n\
+         raise 'columns' unless StepAlert.first_sufficient?([:a, :b])\n",
     );
 }
 
