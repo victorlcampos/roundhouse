@@ -488,21 +488,20 @@ impl EnumConstants {
             let direct_writes = collector.direct_writes;
             match kind {
                 SourceKind::Inputs => {
-                    let (tainted, reflected, snapshot_taint, aliases, derived) =
-                        super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
-                    self.foreign_taint.extend(tainted);
-                    self.reflected.extend(reflected);
-                    self.snapshot_taint.extend(snapshot_taint);
-                    self.snapshot_aliases.extend(aliases);
-                    self.snapshot_derived.extend(derived);
+                    let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
+                    self.foreign_taint.extend(scan.tainted);
+                    self.foreign_key_taint.extend(scan.keys);
+                    self.reflected.extend(scan.reflected);
+                    self.snapshot_taint.extend(scan.snapshot_taint);
+                    self.snapshot_aliases.extend(scan.snapshot_aliases);
+                    self.snapshot_derived.extend(scan.snapshot_derived);
                 }
                 // A boot source calls the app's classes freely (`Gadget.count`):
                 // the scan skips a receiver rooted at a class or module
                 // (`ConstTaint::names_boot_namespace`).
                 SourceKind::Boot => {
-                    let (_, reflected, _, _, _) =
-                        super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
-                    self.snapshot_reflected.extend(reflected);
+                    let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes.clone());
+                    self.snapshot_reflected.extend(scan.reflected);
                     let namespaces: crate::det::HashSet<String> = self
                         .values
                         .iter()
@@ -514,17 +513,17 @@ impl EnumConstants {
                     self.snapshot_taint.extend(tainted.iter().cloned());
                     self.snapshot_aliases.extend(aliases.iter().cloned());
                     self.snapshot_derived.extend(derived.iter().cloned());
+                    self.foreign_key_taint.extend(tainted.iter().cloned());
                     self.foreign_taint.extend(tainted);
                     self.boot_aliases.extend(aliases);
                     self.boot_derived.extend(derived);
                 }
                 SourceKind::Mutations => {
-                    let (_, reflected, tainted, aliases, derived) =
-                        super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
-                    self.snapshot_taint.extend(tainted);
-                    self.snapshot_aliases.extend(aliases);
-                    self.snapshot_derived.extend(derived);
-                    self.snapshot_reflected.extend(reflected);
+                    let scan = super::super::ConstTaint::scan_tree(&result.node(), direct_writes);
+                    self.snapshot_taint.extend(scan.snapshot_taint);
+                    self.snapshot_aliases.extend(scan.snapshot_aliases);
+                    self.snapshot_derived.extend(scan.snapshot_derived);
+                    self.snapshot_reflected.extend(scan.reflected);
                 }
             }
         }

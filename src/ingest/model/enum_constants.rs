@@ -158,6 +158,9 @@ pub(in crate::ingest) struct EnumConstants {
     /// or `Owner::NAME` for a bare `NAME` read in `Owner`'s own body after
     /// the body's one write of it, which Ruby resolves to that owner only.
     foreign_taint: crate::det::HashSet<String>,
+    /// [`Self::foreign_taint`] but for the names only an element read lets
+    /// out (`label = CHANNELS.fetch(c)`): the names whose keys may change.
+    foreign_key_taint: crate::det::HashSet<String>,
     snapshot_taint: crate::det::HashSet<String>,
     snapshot_aliases: Vec<(String, String)>,
     snapshot_derived: Vec<(String, String)>,
@@ -469,6 +472,25 @@ impl EnumConstants {
         key: &str,
         owners: &[String],
     ) -> Option<(String, String, &super::ClassConsts)> {
+        self.owner_constant_in(key, owners, &self.foreign_taint)
+    }
+
+    /// [`Self::owner_constant`] for the Hash keys alone: a name only an
+    /// element read lets out still answers (its keys cannot change).
+    pub(in crate::ingest) fn owner_constant_keys(
+        &self,
+        key: &str,
+        owners: &[String],
+    ) -> Option<(String, String, &super::ClassConsts)> {
+        self.owner_constant_in(key, owners, &self.foreign_key_taint)
+    }
+
+    fn owner_constant_in(
+        &self,
+        key: &str,
+        owners: &[String],
+        taint: &crate::det::HashSet<String>,
+    ) -> Option<(String, String, &super::ClassConsts)> {
         let name = self.resolve_name(key, owners)?;
         if !self.namespace_chain_valid(&name) {
             return None;
@@ -482,8 +504,8 @@ impl EnumConstants {
         if crate::emit::audit::CORE_CONSTANTS.contains(&root) {
             return None;
         }
-        if self.foreign_taint.contains(member)
-            || self.foreign_taint.contains(&name)
+        if taint.contains(member)
+            || taint.contains(&name)
             || self.reflected.contains("Object")
             || owner.split("::").any(|segment| self.reflected.contains(segment))
             || self.write_counts.get(&name) != Some(&1)
