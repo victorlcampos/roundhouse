@@ -15,6 +15,9 @@
 //! written out by hand, one route call per pair, each block variable
 //! replaced by the pair's literal
 //! (`{ open: "open_order" }.each do |path, action| post path, to: "orders##{action}" end`).
+//! A Hash loop of any other body is walked once per pair with its block parameters bound, as an Array loop is,
+//! when each parameter is read only as its text: the whole of a `#{…}` in a String, or the whole value of `as:`
+//! (`{ "/history" => %i[history memory_history] }.each do |suffix, (action, name)| get "memory#{suffix}", … end`).
 //! Any other Hash loop stays the located gap it is on main.
 
 #[path = "support/prerequisite.rs"]
@@ -256,6 +259,128 @@ fn a_symbol_key_is_a_symbol_path() {
     }
 }
 
+/// Hash loops of the shapes the aboard app draws (card #15539): an Array value destructured into the action and the
+/// route name, and two nested loops whose parameters build a `scope`'s path and `as:` prefix. Rails runs the body once
+/// per pair, so the loop draws what its body written out once per pair draws.
+const NESTED_HASH_LOOPS: &str = r##"Rails.application.routes.draw do
+  { "memory.git" => "", "memoria.git" => "legacy_" }.each do |repository, name_prefix|
+    { "boards" => :board_memory_git, "loops" => :loop_memory_git }.each do |prefix, name|
+      scope "#{prefix}/:board/#{repository}", controller: "memory_git", format: false, as: "#{name_prefix}#{name}" do
+        get "info/refs", action: :info_refs, as: :info_refs
+        post "git-upload-pack", action: :upload_pack, as: :upload_pack
+      end
+    end
+  end
+  scope "tags/:tag", constraints: { tag: /[a-z0-9_-]+/ }, format: false do
+    { "" => %i[show tag_memory_page], "/search" => %i[search tag_memory_search],
+      "/history" => %i[history tag_memory_history] }.each do |suffix, (action, name)|
+      get "memory#{suffix}", to: "tag_memory_pages##{action}", as: name
+    end
+  end
+end
+"##;
+
+/// `NESTED_HASH_LOOPS` written out by hand.
+const NESTED_HASH_LOOPS_UNROLLED: &str = r##"Rails.application.routes.draw do
+  scope "boards/:board/memory.git", controller: "memory_git", format: false, as: "board_memory_git" do
+    get "info/refs", action: :info_refs, as: :info_refs
+    post "git-upload-pack", action: :upload_pack, as: :upload_pack
+  end
+  scope "loops/:board/memory.git", controller: "memory_git", format: false, as: "loop_memory_git" do
+    get "info/refs", action: :info_refs, as: :info_refs
+    post "git-upload-pack", action: :upload_pack, as: :upload_pack
+  end
+  scope "boards/:board/memoria.git", controller: "memory_git", format: false, as: "legacy_board_memory_git" do
+    get "info/refs", action: :info_refs, as: :info_refs
+    post "git-upload-pack", action: :upload_pack, as: :upload_pack
+  end
+  scope "loops/:board/memoria.git", controller: "memory_git", format: false, as: "legacy_loop_memory_git" do
+    get "info/refs", action: :info_refs, as: :info_refs
+    post "git-upload-pack", action: :upload_pack, as: :upload_pack
+  end
+  scope "tags/:tag", constraints: { tag: /[a-z0-9_-]+/ }, format: false do
+    get "memory", to: "tag_memory_pages#show", as: :tag_memory_page
+    get "memory/search", to: "tag_memory_pages#search", as: :tag_memory_search
+    get "memory/history", to: "tag_memory_pages#history", as: :tag_memory_history
+  end
+end
+"##;
+
+/// A Hash loop whose body is more than one `to:` route (a `scope` with options and a block, another loop, an `as:`
+/// read from a parameter) or whose value is an Array destructured in the block draws, pair by pair, what its body
+/// written out draws.
+#[test]
+fn a_hash_loop_walks_its_body_once_per_pair() {
+    let looped = table_of(NESTED_HASH_LOOPS);
+    assert_eq!(looped, table_of(NESTED_HASH_LOOPS_UNROLLED));
+    assert_eq!(
+        looped,
+        vec![
+            "GET /boards/:board/memory.git/info/refs MemoryGitController#info_refs board_memory_git_info_refs",
+            "POST /boards/:board/memory.git/git-upload-pack MemoryGitController#upload_pack board_memory_git_upload_pack",
+            "GET /loops/:board/memory.git/info/refs MemoryGitController#info_refs loop_memory_git_info_refs",
+            "POST /loops/:board/memory.git/git-upload-pack MemoryGitController#upload_pack loop_memory_git_upload_pack",
+            "GET /boards/:board/memoria.git/info/refs MemoryGitController#info_refs legacy_board_memory_git_info_refs",
+            "POST /boards/:board/memoria.git/git-upload-pack MemoryGitController#upload_pack legacy_board_memory_git_upload_pack",
+            "GET /loops/:board/memoria.git/info/refs MemoryGitController#info_refs legacy_loop_memory_git_info_refs",
+            "POST /loops/:board/memoria.git/git-upload-pack MemoryGitController#upload_pack legacy_loop_memory_git_upload_pack",
+            "GET /tags/:tag/memory TagMemoryPagesController#show tag_memory_page",
+            "GET /tags/:tag/memory/search TagMemoryPagesController#search tag_memory_search",
+            "GET /tags/:tag/memory/history TagMemoryPagesController#history tag_memory_history",
+        ],
+    );
+    // A parameter read only inside `#{…}` is its text, next to an escape or in a heredoc as anywhere in a String.
+    for (looped, written) in [
+        ("  { a: \"x\" }.each { |path, action| get \"/\\x6#{path}\", to: \"pages##{action}\" }\n",
+         "  get \"/\\x06a\", to: \"pages#x\"\n"),
+        ("  { a: \"x\" }.each do |path, action|\n    get <<~PATH, to: \"pages##{action}\"\n      /live\n    PATH\n  end\n",
+         "  get <<~PATH, to: \"pages#x\"\n    /live\n  PATH\n"),
+    ] {
+        assert_eq!(table_of(&draw(looped)), table_of(&draw(written)), "{looped}");
+    }
+}
+
+/// The routes an app of `routes` plus `files` draws, as `table_of` lists them, through the whole-app ingest, where the
+/// route files read the app's constants.
+fn app_table_of(routes: &str, files: &[(&str, &str)]) -> Result<Vec<String>, String> {
+    let routes = routes.to_string();
+    let files: Vec<(String, String)> = files.iter().map(|(p, s)| (p.to_string(), s.to_string())).collect();
+    std::thread::spawn(move || {
+        let mut tree: std::collections::HashMap<std::path::PathBuf, Vec<u8>> = std::collections::HashMap::new();
+        tree.insert("config/routes.rb".into(), routes.into_bytes());
+        tree.insert("db/schema.rb".into(), b"ActiveRecord::Schema[8.1].define(version: 1) do\nend\n".to_vec());
+        for (path, source) in files {
+            tree.insert(path.into(), source.into_bytes());
+        }
+        let app = roundhouse::ingest::ingest_app_from_tree(tree).map_err(|e| e.to_string())?;
+        Ok(flatten_routes(&app)
+            .into_iter()
+            .map(|r| {
+                let name = if r.named { r.as_name.as_str() } else { "-" };
+                format!("{} {} {}#{} {name}", format!("{:?}", r.method).to_uppercase(), r.path, r.controller.0, r.action)
+            })
+            .collect())
+    })
+    .join()
+    .expect("ingest thread")
+}
+
+/// A key that is an app constant folded to a String is read as its text where the body interpolates it
+/// (`"tags/:tag/#{repository}"`): the same routes as the String written in its place. Read anywhere else, where a
+/// String and a Symbol could draw differently, the loop stays the located gap.
+#[test]
+fn a_constant_key_is_read_where_it_is_interpolated() {
+    let paths = ("app/models/legacy_paths.rb", "module LegacyPaths\n  GIT_REPOSITORY = \"memoria.git\"\nend\n");
+    let controller = ("app/controllers/memory_git_controller.rb", "class MemoryGitController < ActionController::Base\n  def info_refs = head(:ok)\nend\n");
+    let looped = draw("  { \"memory.git\" => \"\", LegacyPaths::GIT_REPOSITORY => \"legacy_\" }.each do |repository, name_prefix|\n    get \"tags/:tag/#{repository}/info/refs\", to: \"memory_git#info_refs\", as: \"#{name_prefix}tag_info_refs\"\n  end\n");
+    let written = draw("  get \"tags/:tag/memory.git/info/refs\", to: \"memory_git#info_refs\", as: \"tag_info_refs\"\n  get \"tags/:tag/memoria.git/info/refs\", to: \"memory_git#info_refs\", as: \"legacy_tag_info_refs\"\n");
+    let table = app_table_of(&looped, &[paths, controller]).expect("the loop ingests");
+    assert_eq!(table, app_table_of(&written, &[paths, controller]).expect("the written routes ingest"));
+    assert_eq!(table.len(), 2, "{table:?}");
+    let whole = draw("  get \"plain\", to: \"pages#plain\"\n  { LegacyPaths::GIT_REPOSITORY => \"show\" }.each { |path, action| get path, to: \"pages##{action}\" }\n");
+    assert!(app_table_of(&whole, &[paths]).is_err(), "a constant read as a whole path stays a gap");
+}
+
 /// Any other Hash loop stays the located gap it is on main: strict ingest fails, survey keeps the sibling route. That
 /// takes in every part the hand-written form could read differently from Ruby (a computed, escaped, repeated or
 /// non-String/Symbol key or value, a splat, an empty Hash), every other block (`|pair|`, `|(k, v)|`, a third or
@@ -292,8 +417,6 @@ fn a_hash_loop_the_walker_cannot_read_stays_a_located_gap() {
         "  { a: \"x\" }.each do |path, action|\n    action.replace(\"y\")\n    get path, to: \"pages##{action}\"\n  end\n",
         "  { first: \"show\", second: \"seen\" }.each { |p, a| get p, to: \"pages##{a}\", as: :page }\n",
         "  { \"old\" => \"show\" }.each { |p, a| get p, path: \"new\", to: \"pages##{a}\" }\n",
-        "  { a: \"x\" }.each { |path, action| get \"/\\x6#{path}\", to: \"pages##{action}\" }\n",
-        "  { a: \"x\" }.each do |path, action|\n    get <<~PATH, to: \"pages##{action}\"\n      /live\n    PATH\n  end\n",
     ] {
         let source = draw(&format!("  get \"plain\", to: \"pages#plain\"\n{body}"));
         assert!(ingest(&source).is_err(), "strict ingest fails loud: {source}");
@@ -411,6 +534,8 @@ fn a_hash_loop_emits_what_its_routes_written_out_emit() {
          draw("  get :health, to: \"pages#show\"\n  get \"other\", to: \"pages#seen\", as: :health\n")),
         (draw("  namespace :admin do\n    { health: \"show\" }.each { |p, a| get \"#{p}/:controller/:action\", to: \"pages##{a}\" }\n  end\n"),
          draw("  namespace :admin do\n    get \"health/:controller/:action\", to: \"pages#show\"\n  end\n")),
+        (draw("  { \"memory.git\" => \"\", \"memoria.git\" => \"legacy_\" }.each do |repo, prefix|\n    { \"boards\" => :board_git, \"loops\" => :loop_git }.each do |seg, name|\n      scope \"#{seg}/:board/#{repo}\", controller: \"pages\", format: false, as: \"#{prefix}#{name}\" do\n        get \"info/refs\", action: :show, as: :refs\n      end\n    end\n  end\n  { \"\" => %i[show page_memory], \"/seen\" => %i[seen page_seen] }.each do |suffix, (action, name)|\n    get \"memory#{suffix}\", to: \"pages##{action}\", as: name\n  end\n"),
+         draw("  scope \"boards/:board/memory.git\", controller: \"pages\", format: false, as: \"board_git\" do\n    get \"info/refs\", action: :show, as: :refs\n  end\n  scope \"loops/:board/memory.git\", controller: \"pages\", format: false, as: \"loop_git\" do\n    get \"info/refs\", action: :show, as: :refs\n  end\n  scope \"boards/:board/memoria.git\", controller: \"pages\", format: false, as: \"legacy_board_git\" do\n    get \"info/refs\", action: :show, as: :refs\n  end\n  scope \"loops/:board/memoria.git\", controller: \"pages\", format: false, as: \"legacy_loop_git\" do\n    get \"info/refs\", action: :show, as: :refs\n  end\n  get \"memory\", to: \"pages#show\", as: :page_memory\n  get \"memory/seen\", to: \"pages#seen\", as: :page_seen\n")),
     ];
     for (looped, written) in pairs {
         for &target in BuildTarget::TRANSPILE {

@@ -1401,6 +1401,20 @@ fn ingest_route_stmts<'pr>(
             continue;
         }
 
+        // `{ "/history" => %i[history memory_history] }.each do |suffix, (action, name)| … end`: the body walked once
+        // per pair, the block parameters bound in the evaluator's frame, as a literal Array loop is below.
+        if let Some(iterations) = literal_hash_each_pairs(&call).filter(|_| cx.hash_loops.get()) {
+            let block = call.block().and_then(|b| b.as_block_node()).expect("a Hash loop has a block");
+            // A body the walker cannot read, in whole or in part, is the loop's located gap, as any other Hash loop is.
+            let walked = super::survey::unless_recorded(|| walk_each_iterations(&block, iterations, file, parent, cx));
+            match walked.and_then(Result::ok).ok_or_else(|| receiver_block_route_stmt(&call, file)) {
+                Ok(new_entries) => entries.extend(new_entries),
+                Err(err) if super::survey::is_active() => super::survey::record(&err),
+                Err(err) => return Err(err),
+            }
+            continue;
+        }
+
         // `%w[alpha beta].each { |page| get page, to: "pages##{page}" }`
         // — Rails evaluates `routes.rb` as Ruby, so a loop draws one
         // route per element. A literal Array of Strings or Symbols is
@@ -2397,6 +2411,30 @@ fn ingest_literal_each(
     };
     // `each_with_index`'s second parameter.
     let index = names.get(1).cloned();
+    let iterations = elements
+        .into_iter()
+        .enumerate()
+        .map(|(at, element)| {
+            let mut bound = vec![(param.clone(), element)];
+            if let Some(name) = &index {
+                bound.push((name.clone(), eval::RVal::Int(at as i64)));
+            }
+            bound
+        })
+        .collect();
+    walk_each_iterations(&block, iterations, file, parent, cx)
+}
+
+/// Walk a loop's block once per iteration, each with its block parameters bound to that iteration's values. Each walk
+/// gets a frame that copies the enclosing one (a loop inside a `concern` still reads `options`), and a parameter that
+/// shadows a local of the same name leaves the local as it was.
+fn walk_each_iterations(
+    block: &ruby_prism::BlockNode<'_>,
+    iterations: Vec<Vec<(String, eval::RVal)>>,
+    file: &str,
+    parent: Option<&str>,
+    cx: &Ctx<'_>,
+) -> IngestResult<Vec<RouteSpec>> {
     // A loop body is a block, like `if`/`unless` arms, `constraints`/
     // `member`/`collection`/`devise_scope` and the generic
     // `block_entries` for `namespace`/`scope`/concern blocks — every
@@ -2409,29 +2447,192 @@ fn ingest_literal_each(
     // silently half-worked instead of being a located gap on every
     // iteration (rubys/roundhouse#1027 review).
     let mut entries = Vec::new();
-    // The block parameter shadows a local of the same name; popping the body's frame must not write it back.
-    let shadowed = eval::get(&param);
-    let shadowed_index = index.as_ref().and_then(|name| eval::get(name));
-    for (at, element) in elements.into_iter().enumerate() {
+    for bound in iterations {
         let Some(body) = block.body() else { break };
+        // The block parameters shadow locals of the same name; popping the body's frame must not write them back.
+        let shadowed: Vec<(String, Option<eval::RVal>)> = bound.iter().map(|(name, _)| (name.clone(), eval::get(name))).collect();
         eval::push_inherited_frame();
-        eval::bind(&param, element);
-        if let Some(name) = &index {
-            eval::bind(name, eval::RVal::Int(at as i64));
+        for (name, value) in bound {
+            eval::bind(&name, value);
         }
         let walked = cx.with_mount_scope(cx.mount_scope_depth.get() + 1, || {
             ingest_route_body(body, file, parent, cx)
         });
         eval::pop_frame();
-        if let Some(outer) = &shadowed {
-            eval::bind(&param, outer.clone());
-        }
-        if let (Some(name), Some(outer)) = (&index, &shadowed_index) {
-            eval::bind(name, outer.clone());
+        for (name, outer) in shadowed {
+            if let Some(outer) = outer {
+                eval::bind(&name, outer);
+            }
         }
         entries.extend(walked?);
     }
     Ok(entries)
+}
+
+/// The block parameters of a Hash loop: the key's name, and the value's name or the names its Array value is
+/// destructured into (`|suffix, (action, name)|`).
+struct HashEachParams {
+    key: String,
+    value: Vec<String>,
+    destructured: bool,
+}
+
+/// Each pair's bindings for `{ … }.each do |key, value| … end`, walked by `walk_each_iterations`, when:
+/// - the receiver is a non-empty Hash literal written in place, its keys distinct Strings or Symbols written without
+///   escapes, or constants the route files fold to a String (`LegacyPaths::GIT_REPOSITORY`), and its values the same
+///   or Arrays of String and Symbol literals (`%i[history tag_memory_history]`);
+/// - `each` takes no arguments, and the block two distinct ordinary parameters, the second plain or destructuring an
+///   Array value of its length into plain names;
+/// - the body reads each parameter only as the whole of a `#{…}` in a String, or as the whole value of `as:`: what
+///   the value's text alone decides. A parameter given as a path, a resource name or another option is read
+///   differently from the literal it holds (a Symbol held in a local is not a Symbol path), and a method called on one
+///   (`action.replace("y")`) could change what a later route reads.
+///
+/// Rails evaluates `routes.rb` as Ruby, so the loop draws what its body draws once per pair, in the Hash's order.
+/// `None` for anything else, which stays a located gap.
+fn literal_hash_each_pairs(call: &ruby_prism::CallNode<'_>) -> Option<Vec<Vec<(String, eval::RVal)>>> {
+    let hash = call.receiver()?.as_hash_node()?;
+    (constant_id_str(&call.name()) == "each" && call.arguments().is_none()).then_some(())?;
+    let block = call.block()?.as_block_node()?;
+    let params = hash_each_params(&block)?;
+    let mut pairs: Vec<(eval::RVal, eval::RVal)> = Vec::new();
+    for element in hash.elements().iter() {
+        let assoc = element.as_assoc_node()?;
+        let key = loop_literal(&assoc.key(), true).filter(|key| !matches!(key, eval::RVal::List(_)))?;
+        pairs.push((key, loop_literal(&assoc.value(), true)?));
+    }
+    let same = |a: &eval::RVal, b: &eval::RVal| match (a, b) {
+        (eval::RVal::Str(a), eval::RVal::Str(b)) | (eval::RVal::Sym(a), eval::RVal::Sym(b)) => a == b,
+        _ => false,
+    };
+    // A repeated key is one pair in Ruby, at the first one's place with the last one's value: not what it reads as.
+    (!pairs.is_empty() && pairs.iter().enumerate().all(|(i, (key, _))| pairs[..i].iter().all(|(other, _)| !same(key, other))))
+        .then_some(())?;
+    let mut names: Vec<&String> = std::iter::once(&params.key).chain(params.value.iter()).collect();
+    names.sort();
+    names.dedup();
+    (names.len() == 1 + params.value.len()).then_some(())?;
+    if let Some(body) = block.body() {
+        reads_only_as_text(&body, &names).then_some(())?;
+    }
+    pairs
+        .into_iter()
+        .map(|(key, value)| {
+            let mut bound = vec![(params.key.clone(), key)];
+            if params.destructured {
+                let eval::RVal::List(items) = value else { return None };
+                (items.len() == params.value.len()).then_some(())?;
+                bound.extend(params.value.iter().cloned().zip(items));
+            } else {
+                bound.push((params.value[0].clone(), value));
+            }
+            Some(bound)
+        })
+        .collect()
+}
+
+/// `|key, value|` or `|key, (a, b)|`: two required parameters, nothing else, the second plain or a destructuring into
+/// plain names with no splat.
+fn hash_each_params(block: &ruby_prism::BlockNode<'_>) -> Option<HashEachParams> {
+    let declared = block.parameters()?.as_block_parameters_node()?;
+    let params = declared.parameters()?;
+    (declared.locals().iter().next().is_none() && params.optionals().iter().next().is_none() && params.rest().is_none()
+        && params.posts().iter().next().is_none() && params.keywords().iter().next().is_none()
+        && params.keyword_rest().is_none() && params.block().is_none()).then_some(())?;
+    let requireds: Vec<Node<'_>> = params.requireds().iter().collect();
+    let [key, value] = requireds.as_slice() else { return None };
+    let key = constant_id_str(&key.as_required_parameter_node()?.name()).to_string();
+    if let Some(value) = value.as_required_parameter_node() {
+        return Some(HashEachParams { key, value: vec![constant_id_str(&value.name()).to_string()], destructured: false });
+    }
+    let tuple = value.as_multi_target_node()?;
+    (tuple.rest().is_none() && tuple.rights().iter().next().is_none()).then_some(())?;
+    let value: Vec<String> = tuple
+        .lefts()
+        .iter()
+        .map(|left| left.as_required_parameter_node().map(|p| constant_id_str(&p.name()).to_string()))
+        .collect::<Option<_>>()?;
+    (!value.is_empty()).then_some(HashEachParams { key, value, destructured: true })
+}
+
+/// A Hash loop's key or value: a String, a Symbol written without escapes, a constant the route files fold to a String
+/// (`LegacyPaths::GIT_REPOSITORY`, read as its text), or, at the top (`nested`), an Array literal of Strings and
+/// Symbols.
+fn loop_literal(node: &Node<'_>, nested: bool) -> Option<eval::RVal> {
+    if let Some(s) = node.as_string_node() {
+        return Some(eval::RVal::Str(String::from_utf8_lossy(s.unescaped()).into_owned()));
+    }
+    if let Some(s) = node.as_symbol_node() {
+        let raw = s.content_loc().as_slice().to_vec();
+        return (raw == s.unescaped()).then(|| eval::RVal::Sym(String::from_utf8_lossy(&raw).into_owned()));
+    }
+    if let Some(array) = node.as_array_node().filter(|_| nested) {
+        return array
+            .elements()
+            .iter()
+            .map(|el| loop_literal(&el, false).filter(|_| el.as_string_node().is_some() || el.as_symbol_node().is_some()))
+            .collect::<Option<Vec<_>>>()
+            .map(eval::RVal::List);
+    }
+    if node.as_constant_read_node().is_some() || node.as_constant_path_node().is_some() {
+        let text = ROUTE_CONSTANTS.with(|cell| cell.borrow().as_ref().and_then(|consts| consts.text(node)))?;
+        return Some(eval::RVal::Str(text));
+    }
+    None
+}
+
+/// Whether `body` reads each of `names` only as the whole of a `#{…}` in a String or as the whole value of `as:`.
+fn reads_only_as_text(body: &Node<'_>, names: &[&String]) -> bool {
+    struct Reads<'n> {
+        names: &'n [&'n String],
+        /// Inside a Symbol, regex or command interpolation, where the text is not a String's.
+        other_interpolation: usize,
+        other_read: bool,
+    }
+    impl Reads<'_> {
+        fn bound(&self, node: &Node<'_>) -> bool {
+            node.as_local_variable_read_node()
+                .is_some_and(|read| self.names.iter().any(|name| name.as_str() == constant_id_str(&read.name())))
+        }
+    }
+    impl<'pr> ruby_prism::Visit<'pr> for Reads<'_> {
+        fn visit_embedded_statements_node(&mut self, node: &ruby_prism::EmbeddedStatementsNode<'pr>) {
+            let whole = node.statements().map(|s| flatten_statements(s.as_node()));
+            if self.other_interpolation == 0 && whole.as_ref().is_some_and(|stmts| stmts.len() == 1 && self.bound(&stmts[0])) {
+                return;
+            }
+            ruby_prism::visit_embedded_statements_node(self, node);
+        }
+        fn visit_assoc_node(&mut self, node: &ruby_prism::AssocNode<'pr>) {
+            if node.key().as_symbol_node().is_some() && symbol_value(&node.key()).as_deref() == Some("as") && self.bound(&node.value()) {
+                return;
+            }
+            ruby_prism::visit_assoc_node(self, node);
+        }
+        fn visit_interpolated_symbol_node(&mut self, node: &ruby_prism::InterpolatedSymbolNode<'pr>) {
+            self.other_interpolation += 1;
+            ruby_prism::visit_interpolated_symbol_node(self, node);
+            self.other_interpolation -= 1;
+        }
+        fn visit_interpolated_regular_expression_node(&mut self, node: &ruby_prism::InterpolatedRegularExpressionNode<'pr>) {
+            self.other_interpolation += 1;
+            ruby_prism::visit_interpolated_regular_expression_node(self, node);
+            self.other_interpolation -= 1;
+        }
+        fn visit_interpolated_x_string_node(&mut self, node: &ruby_prism::InterpolatedXStringNode<'pr>) {
+            self.other_interpolation += 1;
+            ruby_prism::visit_interpolated_x_string_node(self, node);
+            self.other_interpolation -= 1;
+        }
+        fn visit_local_variable_read_node(&mut self, node: &ruby_prism::LocalVariableReadNode<'pr>) {
+            if self.bound(&node.as_node()) {
+                self.other_read = true;
+            }
+        }
+    }
+    let mut reads = Reads { names, other_interpolation: 0, other_read: false };
+    ruby_prism::Visit::visit(&mut reads, body);
+    !reads.other_read
 }
 
 fn conditional_keyword(stmt: &Node<'_>) -> Option<&'static str> {
