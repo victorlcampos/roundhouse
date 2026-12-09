@@ -14,7 +14,7 @@ use super::emit_and_run;
 /// connects; another (the script) broadcasts. The subscriber must be
 /// handed both messages, from the cable file, and the primary must not
 /// have the cable's table.
-const CROSS_PROCESS: &str = r#"
+const CROSS_PROCESS: &str = r##"
 require "sqlite3"
 require "digest"
 raise "primary: #{Main.default_db_path}" unless Main.default_db_path == "storage/production.sqlite3"
@@ -69,7 +69,7 @@ primary = SQLite3::Database.new("storage/production.sqlite3")
 tables = primary.execute("SELECT name FROM sqlite_master WHERE name = 'solid_cable_messages'")
 raise "the primary has solid_cable's table" unless tables.empty?
 puts "solid_cable crossed processes"
-"#;
+"##;
 
 #[test]
 fn solid_cable_carries_broadcasts_between_processes_through_the_cable_database() {
