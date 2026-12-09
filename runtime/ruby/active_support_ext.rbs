@@ -238,6 +238,7 @@ module ActiveSupport
     def formatted_offset: () -> String
     def to_s: () -> String
     def now: () -> Time
+    def local: (Integer year, ?Integer month, ?Integer day, ?Integer hour, ?Integer min, ?Integer sec) -> Time
     def tzinfo: () -> TimeZoneInfo
   end
   class TimeZoneInfo
@@ -259,6 +260,7 @@ module ActiveSupport
   def self.zone_name: (TimeZone? zone) -> String?
   def self.time_at_epoch: (Integer n) -> Time
   def self.local_time: (Integer y, Integer mo, Integer d, Integer h, Integer mi, Integer s, Integer nsec) -> Time
+  def self.local_time_in: (TimeZoneData zone, Integer y, Integer mo, Integer d, Integer h, Integer mi, Integer s, Integer nsec) -> Time
   def self.number_delimited: (Integer | Float number) -> String
   # underscore / remove / demodulize / singularize / humanize / titleize
   # — declared on active_support_inflections.rbs (Ruby/Spinel scaffold;
