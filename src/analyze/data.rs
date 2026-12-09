@@ -201,6 +201,7 @@ pub(super) fn diagnose(app: &App) -> Vec<Diagnostic> {
 /// `new`, `with` and one reader per member, on the class that a
 /// factory creates. The result is the instance type.
 fn add_data_methods(app: &App, info: &mut ClassInfo, id: &ClassId, members: impl IntoIterator<Item = Symbol>) -> Ty {
+    let inherited = app.library_classes.iter().any(|class| class.parent.as_ref() == Some(id));
     let instance = Ty::Class {
         id: id.clone(),
         args: vec![].into(),
@@ -214,7 +215,10 @@ fn add_data_methods(app: &App, info: &mut ClassInfo, id: &ClassId, members: impl
             .filter(|method| method.name.as_str() == name && method.receiver == receiver)
             .last()
             .is_some_and(|method| method.signature.is_none() && !super::expr_calls_super(&method.body));
-        if replaced { Ty::Untyped } else { instance.clone() }
+        // A record with a subclass (`class StepDuration < Data.define(…)`)
+        // hands `new` and `with` down, and both build the receiver's class:
+        // `SelfInstance`, as every inherited class-side `new` answers.
+        if replaced { Ty::Untyped } else if inherited { Ty::SelfInstance } else { instance.clone() }
     };
     info.class_methods
         .insert(Symbol::from("new"), generated("new", MethodReceiver::Class));
