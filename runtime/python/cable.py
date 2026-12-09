@@ -199,3 +199,9 @@ class Broadcasts:
     @staticmethod
     def remove(*, stream: str, target: str) -> None:
         _dispatch(stream, turbo_stream_html("remove", target, ""))
+
+    @staticmethod
+    def refresh(*, stream: str, target: str, html: str) -> None:
+        # Turbo 8's page refresh; the lowering passes an empty target
+        # and html, which the client's refresh action never reads.
+        _dispatch(stream, turbo_stream_html("refresh", target, html))

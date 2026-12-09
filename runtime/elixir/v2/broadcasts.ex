@@ -48,6 +48,8 @@ defmodule Broadcasts do
   def replace(attrs), do: record(:replace, attrs)
   def update(attrs), do: record(:update, attrs)
   def remove(attrs), do: record(:remove, attrs)
+  # Turbo 8's page refresh; the lowering passes an empty target and html.
+  def refresh(attrs), do: record(:refresh, attrs)
 
   @doc "The recorded broadcasts, oldest first."
   def log do

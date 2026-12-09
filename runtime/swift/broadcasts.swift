@@ -21,6 +21,8 @@ enum Broadcasts {
     static func replace(_ args: [String: Any?]) { record("replace", args) }
     static func update(_ args: [String: Any?]) { record("update", args) }
     static func remove(_ args: [String: Any?]) { record("remove", args) }
+    // Turbo 8's page refresh; the lowering passes an empty target and html.
+    static func refresh(_ args: [String: Any?]) { record("refresh", args) }
 
     private static func record(_ action: String, _ opts: [String: Any?]) {
         guard let stream = opts["stream"] as? String else { return }

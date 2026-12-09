@@ -960,6 +960,11 @@ impl Analyzer {
                 ("broadcast_replace_to", Ty::Nil),
                 ("broadcast_update_to", Ty::Nil),
                 ("broadcast_remove_to", Ty::Nil),
+                // The record's own page refresh, which
+                // `rewrite_channel_broadcast_calls` rewrites to
+                // `Broadcasts.refresh` on its `to_gid_param` stream.
+                ("broadcast_refresh", Ty::Nil),
+                ("broadcast_refresh_later", Ty::Nil),
             ] {
                 cls.instance_methods.entry(Symbol::from(name)).or_insert(ty);
             }

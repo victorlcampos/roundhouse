@@ -28,6 +28,8 @@ public static class Broadcasts
     public static void Replace(Dictionary<string, object?> opts) => Record("replace", opts);
     public static void Update(Dictionary<string, object?> opts) => Record("update", opts);
     public static void Remove(Dictionary<string, object?> opts) => Record("remove", opts);
+    // Turbo 8's page refresh; the lowering passes an empty target and html.
+    public static void Refresh(Dictionary<string, object?> opts) => Record("refresh", opts);
 
     private static void Record(string action, Dictionary<string, object?> opts)
     {
