@@ -2229,6 +2229,11 @@ struct ConstTaint {
     /// mutates or lets a variable hold, after the body's one plain
     /// `NAME = …` ([`ConstTaint::scan_tree`] only).
     owned: crate::det::HashSet<String>,
+    /// `Owner::NAME`: a constant a bare `NAME` in `Owner`'s own body lets
+    /// out only through an element read (`label = CHANNELS.fetch(c)`), after
+    /// the body's own write: its elements may change, its keys may not, as
+    /// [`ConstTaint::element_escapes`] for that one owner.
+    owned_elements: crate::det::HashSet<String>,
     /// Constants only an element read lets out (`label = CHANNELS.fetch(c)`,
     /// `CHANNELS[c] << x`): the element may change, the Hash's keys may not
     /// (Ruby freezes a String key and a Symbol never changes), so a key
@@ -2599,6 +2604,7 @@ impl ConstTaint {
             boot_namespaces: None,
             lexical: None,
             owned: Default::default(),
+            owned_elements: Default::default(),
             element_escapes: Default::default(),
         };
         for stmt in stmts {
@@ -2637,6 +2643,7 @@ impl ConstTaint {
             boot_namespaces: None,
             lexical: Some(Vec::new()),
             owned: Default::default(),
+            owned_elements: Default::default(),
             element_escapes: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
@@ -2649,6 +2656,7 @@ impl ConstTaint {
             reflected,
             named_writes,
             owned,
+            owned_elements,
             element_escapes,
             ..
         } = scan;
@@ -2676,11 +2684,27 @@ impl ConstTaint {
         Self::alias_closure(&mut keys, &aliases, &derived);
         keys.extend(owned.iter().cloned());
         tainted.extend(element_escapes);
+        // An owned element read leaves the keys folding, as a by-name one
+        // does; a constant aliasing that owner's constant may hand out the
+        // same elements, so its name is tainted past the keys.
+        for qualified in &owned_elements {
+            let member = qualified.rsplit("::").next().unwrap_or(qualified);
+            for (a, b) in &aliases {
+                if a == member {
+                    tainted.insert(b.clone());
+                }
+                if b == member {
+                    tainted.insert(a.clone());
+                }
+            }
+        }
         let mut snapshot_taint = tainted.clone();
         snapshot_taint.extend(named_writes);
         snapshot_taint.extend(owned.iter().cloned());
+        snapshot_taint.extend(owned_elements.iter().cloned());
         Self::alias_closure(&mut tainted, &aliases, &derived);
         tainted.extend(owned);
+        tainted.extend(owned_elements);
         TreeTaint { tainted, keys, reflected, snapshot_taint, snapshot_aliases, snapshot_derived }
     }
 
@@ -2710,6 +2734,7 @@ impl ConstTaint {
             boot_namespaces: Some(namespaces),
             lexical: None,
             owned: Default::default(),
+            owned_elements: Default::default(),
             element_escapes: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
@@ -2802,7 +2827,12 @@ impl ConstTaint {
             && let Some(owner) = &scope.owner
             && scope.writes.get(&root).is_some_and(|end| *end <= chain.location().start_offset())
         {
-            self.owned.insert(format!("{owner}::{root}"));
+            let qualified = format!("{owner}::{root}");
+            if reads_an_element(chain) {
+                self.owned_elements.insert(qualified);
+            } else {
+                self.owned.insert(qualified);
+            }
             return;
         }
         if reads_an_element(chain) {
