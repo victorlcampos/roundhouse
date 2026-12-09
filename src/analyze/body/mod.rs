@@ -3419,6 +3419,14 @@ impl<'a> BodyTyper<'a> {
                     {
                         filter_map_and_value(body).or(block_ret)
                     }
+                    // `to_h { [k, v] }` answers each entry as a pair: keep its two types, not the literal widened to one element.
+                    // Not an app's own `to_h`, whose block may mean anything.
+                    Some(ExprNode::Lambda { body, .. })
+                        if method.as_str() == "to_h"
+                            && !self.owns_operator(owner_ty, method, class_object_receiver) =>
+                    {
+                        to_h_pair_ty(body).or(block_ret)
+                    }
                     _ => block_ret,
                 };
                 // `each_with_object` answers its seed, filled by the block: `{}` takes the `[]=` writes to the memo, `[]` its pushes.
@@ -8886,6 +8894,30 @@ fn filter_map_and_value(body: &Expr) -> Option<Ty> {
     yielded.into_iter().reduce(union_of)
 }
 
+/// The `[key, value]` pair a `to_h` block answers on every path, as a Tuple
+/// of the keys' and the values' types. `None` when a path answers anything
+/// but a two-element literal (a `next`, a splat, a computed pair).
+fn to_h_pair_ty(body: &Expr) -> Option<Ty> {
+    let mut nexts = Vec::new();
+    if !block_exits(body, &mut nexts, false) || !nexts.is_empty() {
+        return None;
+    }
+    let (mut keys, mut values) = (Vec::new(), Vec::new());
+    for leaf in crate::analyze::value_leaves(body, false) {
+        let ExprNode::Array { elements, .. } = &*leaf.node else { return None };
+        let [key, value] = elements.as_slice() else { return None };
+        if [key, value].iter().any(|e| matches!(&*e.node, ExprNode::Splat { .. })) {
+            return None;
+        }
+        keys.push(key.ty.clone()?);
+        values.push(value.ty.clone()?);
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    Some(Ty::Tuple { elems: vec![union_many(keys), union_many(values)].into() })
+}
+
 /// Collect this block's `next` values, leaving out inner blocks and loops,
 /// which own their `next`. A bare `next` is nil; only `filter_map` drops
 /// a literal `next false`. `false` on a `break` or an untyped value.
@@ -9086,7 +9118,7 @@ fn is_time_const(e: &Expr) -> bool {
     matches!(&*e.node, ExprNode::Const { path } if path.len() == 1 && path[0].as_str() == "Time")
 }
 
-// The empty scalar-list form stays unmodeled; the double-array form follows the admitted Params.expect_array reader.
+// The empty scalar-list form follows Params.expect_scalars; the double-array form the admitted Params.expect_array reader.
 fn expect_hash_arg_ty(recv: Option<&Expr>, recv_ty: Option<&Ty>, method: &str, args: &[crate::expr::Expr], upload_array_fields: Option<&std::collections::BTreeSet<Symbol>>) -> Option<Ty> {
     use crate::expr::ExprNode;
     if method != "expect" {
@@ -9103,6 +9135,16 @@ fn expect_hash_arg_ty(recv: Option<&Expr>, recv_ty: Option<&Ty>, method: &str, a
     let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
     let [(resource, permitted)] = entries.as_slice() else { return None };
     let ExprNode::Array { elements, .. } = &*permitted.node else { return None };
+    // `params.expect(ids: [])`: the scalars under the key, each the String a request carries (`Params.expect_scalars`).
+    if elements.is_empty()
+        && matches!(&*resource.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })
+        && recv.is_some_and(|expr| matches!(&*expr.node,
+                ExprNode::Send { recv: None, method, args, .. }
+                    if method.as_str() == "params" && args.is_empty())
+                || matches!(&*expr.node, ExprNode::Ivar { name } if name.as_str() == "params"))
+    {
+        return Some(Ty::Array { elem: Ty::Str.into() });
+    }
     if let [inner] = elements.as_slice()
         && matches!(&*resource.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } })
         && let ExprNode::Array { elements: fields, .. } = &*inner.node

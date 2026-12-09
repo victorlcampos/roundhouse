@@ -23788,3 +23788,7 @@ mod required_ignored_lib_file;
 mod const_class_eval_defs_contract;
 #[path = "emit_and_run/const_class_eval_defs.rs"]
 mod const_class_eval_defs;
+#[path = "support/to_h_pairs_expect_array_app.rs"]
+mod to_h_pairs_expect_array_app;
+#[path = "emit_and_run/to_h_pairs_expect_array.rs"]
+mod to_h_pairs_expect_array;
