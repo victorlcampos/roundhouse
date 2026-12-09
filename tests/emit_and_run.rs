@@ -21651,6 +21651,8 @@ mod value_seq_order;
 mod typescript_error_class;
 #[path = "emit_and_run/class_macros.rs"]
 mod class_macros;
+#[path = "emit_and_run/class_macro_locals.rs"]
+mod class_macro_locals;
 #[path = "emit_and_run/accessor_override.rs"]
 mod accessor_override;
 #[path = "emit_and_run/reset_counters.rs"]
@@ -24012,5 +24014,7 @@ mod const_class_eval_defs;
 mod to_h_pairs_expect_array_app;
 #[path = "emit_and_run/to_h_pairs_expect_array.rs"]
 mod to_h_pairs_expect_array;
+#[path = "emit_and_run/spaceship_as_integer.rs"]
+mod spaceship_as_integer;
 #[path = "emit_and_run/previously_was_unchanged_column.rs"]
 mod previously_was_unchanged_column;

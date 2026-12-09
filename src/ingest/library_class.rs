@@ -1571,9 +1571,18 @@ pub(super) fn library_class_and_struct_base(
     } else {
         None
     };
-    let parent = match &struct_members {
-        Some(_) => Some(struct_base_id(&owner)),
-        None => parent,
+    // `class X < Data.define(:a, :b)` — the same shape with Data's
+    // factory: Ruby builds an anonymous Data class whose readers,
+    // constructor and `with` the class inherits.
+    let data_superclass = if parent.is_none() && struct_members.is_none() {
+        class.superclass().and_then(|n| data_superclass_members(&n).map(|members| (members, super::util::node_span(&n, file))))
+    } else {
+        None
+    };
+    let parent = match (&struct_members, &data_superclass) {
+        (Some(_), _) => Some(struct_base_id(&owner)),
+        (None, Some(_)) => Some(data_base_id(&owner)),
+        (None, None) => parent,
     };
     let deferred = parent.is_none()
         && class.superclass().is_some_and(|n| super::configured_superclass::defer(&owner, &n, source_parent_span, file));
@@ -1696,7 +1705,8 @@ pub(super) fn library_class_and_struct_base(
     };
     let base = struct_members
         .as_ref()
-        .map(|(members, keyword_init)| struct_base_class(&owner, members, *keyword_init));
+        .map(|(members, keyword_init)| struct_base_class(&owner, members, *keyword_init))
+        .or_else(|| data_superclass.as_ref().map(|(members, span)| data_base_class(&owner, members, *span)));
     class_initializers.extend(take_class_ivar_initializers(&mut unknown_calls));
     Ok((
         LibraryClass {
@@ -1705,7 +1715,7 @@ pub(super) fn library_class_and_struct_base(
             parent,
             // Struct.new bases replace the source superclass expression;
             // keep the source span only when the Const parent survived.
-            parent_span: if struct_members.is_some() {
+            parent_span: if struct_members.is_some() || data_superclass.is_some() {
                 Span::synthetic()
             } else {
                 source_parent_span
@@ -2503,6 +2513,63 @@ fn struct_superclass_members(node: &ruby_prism::Node<'_>) -> Option<(Vec<Symbol>
         return None;
     }
     Some((members, keyword_init))
+}
+
+/// `Data.define(:a, :b)` in SUPERCLASS position, without a block → its
+/// member names (none is a Data class too). `None` for a block, a
+/// non-Symbol or repeated member, or a receiver other than `Data`.
+fn data_superclass_members(node: &ruby_prism::Node<'_>) -> Option<Vec<Symbol>> {
+    let call = node.as_call_node()?;
+    if call.name().as_slice() != b"define" || call.block().is_some() {
+        return None;
+    }
+    let path = constant_path_of(&call.receiver()?)?;
+    if path != ["Data"] && path != ["::Data"] {
+        return None;
+    }
+    let mut members: Vec<Symbol> = Vec::new();
+    for arg in call.arguments().map(|args| args.arguments().iter().collect::<Vec<_>>()).unwrap_or_default() {
+        let member = Symbol::from(symbol_value(&arg)?);
+        if members.contains(&member) {
+            return None;
+        }
+        members.push(member);
+    }
+    Some(members)
+}
+
+/// The anonymous Data class of a `class X < Data.define(…)`, named like a
+/// Struct base: a sibling, `XData`, so no constant inside `X` shadows
+/// `::Data`.
+fn data_base_id(owner: &ClassId) -> ClassId {
+    ClassId(Symbol::from(format!("{}Data", owner.0.as_str())))
+}
+
+/// The base a `class X < Data.define(:a, :b)` becomes: a file-level
+/// `XData = Data.define(:a, :b)` with no body, which the analyzer and the
+/// Ruby and Spinel emitters already model (readers, `new`, `with`). The
+/// class keeps its own body and lexical scope; only the factory moves.
+fn data_base_class(owner: &ClassId, members: &[Symbol], span: Span) -> LibraryClass {
+    LibraryClass {
+        name: data_base_id(owner),
+        is_module: false,
+        parent: None,
+        parent_span: Span::synthetic(),
+        includes: Vec::new(),
+        include_spans: Vec::new(),
+        include_statements: Vec::new(),
+        methods: Vec::new(),
+        nullable_columns: Vec::new(),
+        origin: Some(crate::dialect::LibraryClassOrigin::DataDefine {
+            members: members.to_vec(),
+            span,
+            class_constant_start: None,
+        }),
+        constants: Vec::new(),
+        conditional_definitions: Vec::new(),
+        unknown_calls: Vec::new(),
+        class_ivar_initializers: Vec::new(),
+    }
 }
 
 /// The name given to the anonymous struct that stood in superclass
@@ -9044,9 +9111,10 @@ pub(in crate::ingest) fn ingest_concern_model_items_with_constants(
         let _constants = super::define_method_loop::Scope::enter(super::define_method_loop::ConstTable::of(&id, &flatten_statements(module.body().unwrap())));
         let mut items: Vec<ModelBodyItem> = Vec::new();
         let mut enums: Vec<ConcernEnumDecl> = Vec::new();
+        // `self.extend ActiveSupport::Concern` is the same `extend` on the module.
         let is_concern = flatten_statements(module.body().unwrap()).iter().any(|stmt| {
             stmt.as_call_node().is_some_and(|call| {
-                call.receiver().is_none()
+                call.receiver().is_none_or(|r| r.as_self_node().is_some())
                     && call.block().is_none()
                     && constant_id_str(&call.name()) == "extend"
                     && call.arguments().is_some_and(|args| {
