@@ -10,6 +10,11 @@ impl EnumConstants {
             &self.boot_aliases,
             &self.boot_derived,
         );
+        super::super::ConstTaint::close_aliases(
+            &mut self.foreign_key_taint,
+            &self.boot_aliases,
+            &self.boot_derived,
+        );
         let facts = std::mem::take(&mut self.facts);
         for fact in &facts {
             let SourceFact::Write(subject) = fact else {

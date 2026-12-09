@@ -2172,8 +2172,27 @@ const READ_ONLY_CONST_METHODS: &[&str] = &[
     "filter_map", "each_slice", "each_key", "each_value", "each_pair", "values_at", "slice", "except", "take",
     "drop", "uniq", "compact", "reverse", "flatten", "invert", "transform_values", "transform_keys", "minmax",
     "intersection", "union", "difference", "excluding", "including", "&", "|", "+", "-", "*", "**", "-@", "source", "options",
-    "match", "match?", "=~", "===", "==", "!=", "eql?", "hash", "is_a?", "nil?", "present?", "blank?",
+    "match", "match?", "=~", "===", "==", "!=", "eql?", "hash", "is_a?", "nil?", "present?", "blank?", "exclude?",
+    // `Widget.new(…)` builds an instance: it never changes the class the
+    // constant holds, and no literal a constant folds responds to it. A
+    // mutation through the instance (`Widget.new.kinds << "x"`) is still
+    // the call it is, rooted at `Widget`.
+    "new",
 ];
+
+/// Whether `recv.method` leaves the constant `recv` is rooted at as it was:
+/// a [`READ_ONLY_CONST_METHODS`] call, one whose result is a new object
+/// ([`FRESH_RESULT_METHODS`]: `LIMIT / 1.megabyte`, `MODES <=> other`), or
+/// `Data.define(…)`, which builds a new class from Ruby's own `Data`.
+fn reads_without_mutating(recv: &Node<'_>, method: &str) -> bool {
+    READ_ONLY_CONST_METHODS.contains(&method)
+        || FRESH_RESULT_METHODS.contains(&method)
+        || (method == "define"
+            && (recv.as_constant_read_node().is_some_and(|c| constant_id_str(&c.name()) == "Data")
+                || recv.as_constant_path_node().is_some_and(|c| {
+                    c.parent().is_none() && c.name().is_some_and(|n| constant_id_str(&n) == "Data")
+                })))
+}
 
 /// The names a class body writes, or may mutate, anywhere other than
 /// one plain top-level `NAME = …` (see [`ClassConsts::collect`]).
@@ -2202,6 +2221,61 @@ struct ConstTaint {
     /// define. A call on one, or a variable holding one, is not a change
     /// to a constant (`Gadget.count`); see [`ConstTaint::names_boot_namespace`].
     boot_namespaces: Option<crate::det::HashSet<String>>,
+    /// For a whole input file ([`ConstTaint::scan_tree`]): the class and
+    /// module bodies around the node being visited, innermost last. `None`
+    /// outside that scan, where every taint is by name.
+    lexical: Option<Vec<LexicalScope>>,
+    /// `Owner::NAME`: a constant a bare `NAME` in `Owner`'s own body
+    /// mutates or lets a variable hold, after the body's one plain
+    /// `NAME = …` ([`ConstTaint::scan_tree`] only).
+    owned: crate::det::HashSet<String>,
+    /// `Owner::NAME`: a constant a bare `NAME` in `Owner`'s own body lets
+    /// out only through an element read (`label = CHANNELS.fetch(c)`), after
+    /// the body's own write: its elements may change, its keys may not, as
+    /// [`ConstTaint::element_escapes`] for that one owner.
+    owned_elements: crate::det::HashSet<String>,
+    /// Constants only an element read lets out (`label = CHANNELS.fetch(c)`,
+    /// `CHANNELS[c] << x`): the element may change, the Hash's keys may not
+    /// (Ruby freezes a String key and a Symbol never changes), so a key
+    /// list still folds; see [`ConstTaint::scan_keys`].
+    element_escapes: crate::det::HashSet<String>,
+}
+
+/// A class or module body [`ConstTaint::scan_tree`] is inside.
+struct LexicalScope {
+    /// The owner's name as the constant prepass records it (the enclosing
+    /// owner's name, then the path), or `None` where a bare name's owner
+    /// is not certain: a singleton class, a qualified path inside another
+    /// body (`module W; class A::B`, which may reopen `::A::B`), or
+    /// anything inside one of those.
+    owner: Option<String>,
+    /// The body's plain top-level `NAME = …` writes: each name with the
+    /// offset where its write ends.
+    writes: crate::det::HashMap<String, usize>,
+}
+
+/// The calls that read one element of a constant (`CHANNELS.fetch(:a)`,
+/// `CHANNELS[:a]`, `CHANNELS.dig(:a, :b)`): what a chain built on one
+/// changes is that element, never which keys the constant has.
+const ELEMENT_READ_METHODS: &[&str] = &["fetch", "[]", "dig"];
+
+/// Whether `node`'s receiver chain reaches its constant through an
+/// [`ELEMENT_READ_METHODS`] call made on the constant itself.
+fn reads_an_element(node: &Node<'_>) -> bool {
+    if let Some(paren) = node.as_parentheses_node() {
+        return paren.body().is_some_and(|body| reads_an_element(&body));
+    }
+    if let Some(stmts) = node.as_statements_node() {
+        let body: Vec<Node<'_>> = stmts.body().iter().collect();
+        let [only] = body.as_slice() else { return false };
+        return reads_an_element(only);
+    }
+    let Some(call) = node.as_call_node() else { return false };
+    let Some(recv) = call.receiver() else { return false };
+    if recv.as_constant_read_node().is_some() || recv.as_constant_path_node().is_some() {
+        return ELEMENT_READ_METHODS.contains(&constant_id_str(&call.name()).as_ref());
+    }
+    reads_an_element(&recv)
 }
 
 /// Calls on an owner that can write or remove its constants, run code in
@@ -2224,7 +2298,7 @@ const FRESH_RESULT_METHODS: &[&str] = &[
     "map", "collect", "flat_map", "select", "filter", "reject", "filter_map", "sort", "sort_by", "uniq", "compact",
     "reverse", "flatten", "dup", "clone", "size", "length", "count", "sum", "keys", "values", "join", "to_s",
     "to_sym", "to_i", "to_f", "inspect", "index_by", "index_with", "group_by", "partition", "tally", "zip",
-    "include?", "member?", "key?", "any?", "all?", "none?", "empty?", "nil?", "frozen?", "is_a?",
+    "include?", "member?", "key?", "any?", "all?", "none?", "empty?", "nil?", "frozen?", "is_a?", "exclude?",
 ];
 
 /// The constant a `const_set(:Name, …)` / `remove_const(:Name)` names with a
@@ -2482,12 +2556,36 @@ fn constant_reads_classified(node: &Node<'_>) -> (Vec<String>, Vec<String>) {
     (reads.aliased, reads.derived)
 }
 
+/// What [`ConstTaint::scan_tree`] finds in one file.
+pub(super) struct TreeTaint {
+    /// The names it may leave with another value, over its alias edges.
+    pub(super) tainted: crate::det::HashSet<String>,
+    /// The names whose keys it may change: `tainted` but for the
+    /// constants only an element read lets out.
+    pub(super) keys: crate::det::HashSet<String>,
+    /// The [`REFLECTION_METHODS`] receivers.
+    pub(super) reflected: crate::det::HashSet<String>,
+    pub(super) snapshot_taint: crate::det::HashSet<String>,
+    pub(super) snapshot_aliases: Vec<(String, String)>,
+    pub(super) snapshot_derived: Vec<(String, String)>,
+}
+
 impl ConstTaint {
     fn scan(stmts: &[Node<'_>]) -> crate::det::HashSet<String> {
         Self::scan_with_proven_reads(stmts, Default::default())
     }
 
     fn scan_with_proven_reads(stmts: &[Node<'_>], proven_reads: crate::det::HashSet<(usize, usize)>) -> crate::det::HashSet<String> {
+        Self::scan_keys(stmts, proven_reads).0
+    }
+
+    /// [`ConstTaint::scan`], and apart from it the names whose keys may
+    /// change: the taint without the constants only an element read lets
+    /// out ([`ConstTaint::element_escapes`]).
+    fn scan_keys(
+        stmts: &[Node<'_>],
+        proven_reads: crate::det::HashSet<(usize, usize)>,
+    ) -> (crate::det::HashSet<String>, crate::det::HashSet<String>) {
         let mut scan = ConstTaint {
             proven_reads,
             top_level: stmts
@@ -2504,14 +2602,21 @@ impl ConstTaint {
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            lexical: None,
+            owned: Default::default(),
+            owned_elements: Default::default(),
+            element_escapes: Default::default(),
         };
         for stmt in stmts {
             ruby_prism::Visit::visit(&mut scan, stmt);
         }
-        let ConstTaint { top_writes, mut tainted, aliases, derived, .. } = scan;
+        let ConstTaint { top_writes, mut tainted, aliases, derived, element_escapes, .. } = scan;
         tainted.extend(top_writes.into_iter().filter(|(_, n)| *n > 1).map(|(name, _)| name));
+        let mut keys = tainted.clone();
+        Self::alias_closure(&mut keys, &aliases, &derived);
+        tainted.extend(element_escapes);
         Self::alias_closure(&mut tainted, &aliases, &derived);
-        tainted
+        (tainted, keys)
     }
 
     /// A whole file, for constants other bodies read: every write but the
@@ -2523,13 +2628,7 @@ impl ConstTaint {
     fn scan_tree(
         root: &Node<'_>,
         direct_writes: crate::det::HashSet<usize>,
-    ) -> (
-        crate::det::HashSet<String>,
-        crate::det::HashSet<String>,
-        crate::det::HashSet<String>,
-        Vec<(String, String)>,
-        Vec<(String, String)>,
-    ) {
+    ) -> TreeTaint {
         let mut scan = ConstTaint {
             proven_reads: Default::default(),
             top_level: direct_writes,
@@ -2542,6 +2641,10 @@ impl ConstTaint {
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: None,
+            lexical: Some(Vec::new()),
+            owned: Default::default(),
+            owned_elements: Default::default(),
+            element_escapes: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
         let ConstTaint {
@@ -2552,12 +2655,57 @@ impl ConstTaint {
             snapshot_derived,
             reflected,
             named_writes,
+            owned,
+            owned_elements,
+            element_escapes,
             ..
         } = scan;
+        // A constant whose value names an owned one (`ALIAS = KINDS`) may
+        // be that object, whatever owner it is read through: its name is
+        // tainted, and the closure takes it from there. A value derived
+        // from it (`COUNT = KINDS.size`) is tainted by name too.
+        for qualified in &owned {
+            let member = qualified.rsplit("::").next().unwrap_or(qualified);
+            for (a, b) in &aliases {
+                if a == member {
+                    tainted.insert(b.clone());
+                }
+                if b == member {
+                    tainted.insert(a.clone());
+                }
+            }
+            for (source, target) in &derived {
+                if source == member {
+                    tainted.insert(target.clone());
+                }
+            }
+        }
+        let mut keys = tainted.clone();
+        Self::alias_closure(&mut keys, &aliases, &derived);
+        keys.extend(owned.iter().cloned());
+        tainted.extend(element_escapes);
+        // An owned element read leaves the keys folding, as a by-name one
+        // does; a constant aliasing that owner's constant may hand out the
+        // same elements, so its name is tainted past the keys.
+        for qualified in &owned_elements {
+            let member = qualified.rsplit("::").next().unwrap_or(qualified);
+            for (a, b) in &aliases {
+                if a == member {
+                    tainted.insert(b.clone());
+                }
+                if b == member {
+                    tainted.insert(a.clone());
+                }
+            }
+        }
         let mut snapshot_taint = tainted.clone();
         snapshot_taint.extend(named_writes);
+        snapshot_taint.extend(owned.iter().cloned());
+        snapshot_taint.extend(owned_elements.iter().cloned());
         Self::alias_closure(&mut tainted, &aliases, &derived);
-        (tainted, reflected, snapshot_taint, snapshot_aliases, snapshot_derived)
+        tainted.extend(owned);
+        tainted.extend(owned_elements);
+        TreeTaint { tainted, keys, reflected, snapshot_taint, snapshot_aliases, snapshot_derived }
     }
 
     /// The names a source that runs at boot may leave with another value:
@@ -2584,9 +2732,14 @@ impl ConstTaint {
             reflected: Default::default(),
             named_writes: Default::default(),
             boot_namespaces: Some(namespaces),
+            lexical: None,
+            owned: Default::default(),
+            owned_elements: Default::default(),
+            element_escapes: Default::default(),
         };
         ruby_prism::Visit::visit(&mut scan, root);
-        let ConstTaint { mut tainted, aliases, derived, named_writes, .. } = scan;
+        let ConstTaint { mut tainted, aliases, derived, named_writes, element_escapes, .. } = scan;
+        tainted.extend(element_escapes);
         tainted.extend(named_writes);
         // Unclosed: an alias one boot source writes and another mutates
         // through is one object, so the caller closes over every boot
@@ -2655,8 +2808,65 @@ impl ConstTaint {
         if self.names_boot_namespace(value) {
             return;
         }
-        if let Some(root) = chain_root(value) {
+        self.taint_root(value);
+    }
+
+    /// Taint the constant `chain`'s receiver chain is rooted at. A bare
+    /// `NAME` read in a body whose own plain `NAME = …` came before it is
+    /// Ruby's lexical lookup of that owner's constant, nothing else's
+    /// (Ruby reads the innermost lexical scope first): in a whole-file
+    /// scan it taints `Owner::NAME`, and another owner's `NAME` still
+    /// folds. Otherwise a chain that reaches the constant through an
+    /// element read taints only its elements, and every other root
+    /// taints the name.
+    fn taint_root(&mut self, chain: &Node<'_>) {
+        let Some(root) = chain_root(chain) else { return };
+        if let Some(scopes) = &self.lexical
+            && chain_root_path(chain).is_some_and(|path| path == root)
+            && let Some(scope) = scopes.last()
+            && let Some(owner) = &scope.owner
+            && scope.writes.get(&root).is_some_and(|end| *end <= chain.location().start_offset())
+        {
+            let qualified = format!("{owner}::{root}");
+            if reads_an_element(chain) {
+                self.owned_elements.insert(qualified);
+            } else {
+                self.owned.insert(qualified);
+            }
+            return;
+        }
+        if reads_an_element(chain) {
+            self.element_escapes.insert(root);
+        } else {
             self.tainted.insert(root);
+        }
+    }
+
+    /// Enter a class or module body for [`ConstTaint::lexical`].
+    fn enter_scope(&mut self, path: Option<Node<'_>>, body: Option<Node<'_>>) {
+        let Some(scopes) = &self.lexical else { return };
+        let outer = scopes.last().map(|scope| scope.owner.clone());
+        let owner = match (path.and_then(|p| enum_constants::EnumConstants::path(&p)), outer) {
+            (Some(path), None) => Some(path.trim_start_matches("::").to_string()),
+            (Some(path), Some(Some(outer))) if !path.contains("::") => Some(format!("{outer}::{path}")),
+            _ => None,
+        };
+        let mut writes = crate::det::HashMap::default();
+        for stmt in body.map(flatten_statements).unwrap_or_default() {
+            if let Some(cw) = stmt.as_constant_write_node()
+                && self.top_level.contains(&cw.location().start_offset())
+            {
+                writes.entry(constant_id_str(&cw.name()).to_string()).or_insert(cw.location().end_offset());
+            }
+        }
+        if let Some(scopes) = &mut self.lexical {
+            scopes.push(LexicalScope { owner, writes });
+        }
+    }
+
+    fn leave_scope(&mut self) {
+        if let Some(scopes) = &mut self.lexical {
+            scopes.pop();
         }
     }
 
@@ -2668,6 +2878,21 @@ impl ConstTaint {
 }
 
 impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
+    fn visit_class_node(&mut self, node: &ruby_prism::ClassNode<'pr>) {
+        self.enter_scope(Some(node.constant_path()), node.body());
+        ruby_prism::visit_class_node(self, node);
+        self.leave_scope();
+    }
+    fn visit_module_node(&mut self, node: &ruby_prism::ModuleNode<'pr>) {
+        self.enter_scope(Some(node.constant_path()), node.body());
+        ruby_prism::visit_module_node(self, node);
+        self.leave_scope();
+    }
+    fn visit_singleton_class_node(&mut self, node: &ruby_prism::SingletonClassNode<'pr>) {
+        self.enter_scope(None, None);
+        ruby_prism::visit_singleton_class_node(self, node);
+        self.leave_scope();
+    }
     fn visit_constant_write_node(&mut self, node: &ruby_prism::ConstantWriteNode<'pr>) {
         let name = constant_id_str(&node.name()).to_string();
         if self.top_level.contains(&node.location().start_offset()) {
@@ -2757,10 +2982,8 @@ impl<'pr> ruby_prism::Visit<'pr> for ConstTaint {
         }
         if let Some(recv) = node.receiver() {
             let method = constant_id_str(&node.name());
-            if !READ_ONLY_CONST_METHODS.contains(&method.as_ref()) && !self.names_boot_namespace(&recv) {
-                if let Some(root) = chain_root(&recv) {
-                    self.tainted.insert(root);
-                }
+            if !reads_without_mutating(&recv, &method) && !self.names_boot_namespace(&recv) {
+                self.taint_root(&recv);
             }
             if REFLECTION_METHODS.contains(&method.as_ref())
                 && !send_cannot_reflect(node, false)
@@ -3039,7 +3262,7 @@ impl ClassConsts {
         // macro is read, so a second write, a write under `if`, or an
         // `NAME << x` leaves no value it could trust. Refusing beats a
         // wrong one: the validation stays the reported gap.
-        let tainted = ConstTaint::scan(stmts);
+        let (tainted, keys_tainted) = ConstTaint::scan_keys(stmts, Default::default());
         for stmt in stmts {
             let defined = if let Some(m) = stmt.as_module_node() {
                 Some(m.constant_path())
@@ -3056,6 +3279,12 @@ impl ClassConsts {
             self.defined_names.insert(name.clone());
             self.local_written_at.entry(name.clone()).or_insert(cw.location().end_offset());
             if tainted.contains(&name) {
+                // Only an element left: the Hash's keys still fold.
+                if !keys_tainted.contains(&name)
+                    && let Some(keys) = self.hash_keys_of(&cw.value())
+                {
+                    self.hash_keys.insert(name, keys);
+                }
                 continue;
             }
             let value = cw.value();
@@ -3449,7 +3678,16 @@ impl ClassConsts {
             {
                 continue;
             }
-            let Some((owner, member, table)) = constants.owner_constant(&key, owners) else { continue };
+            let Some((owner, member, table)) = constants.owner_constant(&key, owners) else {
+                // A constant only an element read lets out: its keys.
+                if let Some((owner, member, table)) = constants.owner_constant_keys(&key, owners)
+                    && Some(owner.as_str()) != own
+                    && let Some(value) = table.hash_keys.get(&member)
+                {
+                    self.hash_keys.insert(key.clone(), value.clone());
+                }
+                continue;
+            };
             if Some(owner.as_str()) == own {
                 continue;
             }

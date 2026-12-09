@@ -667,3 +667,188 @@ fn def_only_class_eval_block_keeps_owner_constants_folding_while_reflecting_eval
         assert!(gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":kind,")), "{case}: {gaps:?}");
     }
 }
+
+/// Reads that leave a constant as it was kept another owner's same-named
+/// constant from folding, because a mutation taints the name in every
+/// owner: arithmetic or a comparison on it (`LIMIT / 1.megabyte`), the
+/// `exclude?` Active Support adds, building an instance of a class a
+/// constant holds (`Version.new(…)`), and `Data.define(…)`. Through a
+/// constant whose value names the folded one (`SCHEMA = { enum: MODES }`,
+/// `Item = Data.define(…) do … KINDS … end`), each also reached that one.
+/// A real mutation of each, through the same shapes, still stays the gap.
+#[test]
+fn reads_that_leave_a_constant_unchanged_keep_its_owners_folding() {
+    let kinds = "module Kinds\n  MODES = %w(x y).freeze\n  ALL = %w(a b).freeze\n  KINDS = %w(c d).freeze\n  LIMIT = 4\nend\n";
+    let readers = "module Tools
+  SCHEMA = { size: \"up to #{Kinds::LIMIT / 2}\", mode: { enum: Kinds::MODES } }.freeze
+
+  class Activity
+    def self.check(kind)
+      raise ArgumentError if Kinds::ALL.exclude?(kind)
+    end
+  end
+
+  class Prices
+    Version = Data.define(:date) do
+      def kinds = KINDS
+    end
+
+    def self.current = Version.new(date: 1)
+  end
+end
+";
+    let model = "class Widget < ApplicationRecord
+  validates :mode, inclusion: { in: Kinds::MODES }
+  validates :kind, inclusion: { in: Kinds::ALL }
+  validates :code, inclusion: { in: Kinds::KINDS }
+  validates :text, length: { maximum: Kinds::LIMIT }
+end
+";
+    let (app, gaps) = ingest(&[("app/models/kinds.rb", kinds), ("app/models/tools.rb", readers), ("app/models/widget.rb", model)]);
+    for attr in ["mode", "kind", "code", "text"] {
+        assert_eq!(rules(&app, "Widget", attr).len(), 1, "{attr}: {:?} {gaps:?}", rules(&app, "Widget", attr));
+    }
+    assert!(!gaps.iter().any(|g| g.contains("widget.rb")), "{gaps:?}");
+
+    // The same shapes with a mutation: each constant stays the gap.
+    let mutators = "module Tools
+  SCHEMA = { mode: { enum: Kinds::MODES } }.freeze
+
+  class Activity
+    def self.add(kind)
+      SCHEMA[:mode][:enum] << kind
+      Kinds::ALL.concat([kind])
+    end
+  end
+
+  class Prices
+    Version = Data.define(:date) do
+      def kinds = KINDS
+    end
+
+    def self.add(kind) = Version.new(date: 1).kinds << kind
+  end
+end
+";
+    let (app, gaps) = ingest(&[("app/models/kinds.rb", kinds), ("app/models/tools.rb", mutators), ("app/models/widget.rb", model)]);
+    for attr in ["mode", "kind", "code"] {
+        assert!(rules(&app, "Widget", attr).is_empty(), "{attr}: {:?}", rules(&app, "Widget", attr));
+        assert!(gaps.iter().any(|g| g.contains("widget.rb") && g.contains(&format!(":{attr},"))), "{attr}: {gaps:?}");
+    }
+    assert_eq!(rules(&app, "Widget", "text").len(), 1, "{gaps:?}");
+}
+
+/// A bare `KINDS` in a body that wrote its own `KINDS = …` before it is
+/// Ruby's lexical lookup of that owner's constant: a variable holding it
+/// (`fields = KINDS.fetch(kind)`) or a mutation of it may change that one
+/// only, and another owner's `KINDS` still folds. Every other shape keeps
+/// tainting the name: a body without its own write, a read before the
+/// body's write, a singleton class, a qualified class inside another
+/// body, a path, and a constant that aliases the owned one.
+#[test]
+fn a_bare_read_after_the_bodys_own_write_taints_only_that_owner() {
+    let operation = "class Operation\n  KINDS = %w[tool form].freeze\nend\n";
+    let model = "class Widget < ApplicationRecord\n  validates :kind, inclusion: { in: Operation::KINDS }\nend\n";
+    let folds = |text: &str| {
+        let (app, gaps) = ingest(&[
+            ("app/models/operation.rb", operation),
+            ("app/models/config_text.rb", text),
+            ("app/models/widget.rb", model),
+        ]);
+        let folded = !rules(&app, "Widget", "kind").is_empty();
+        assert_eq!(folded, !gaps.iter().any(|g| g.contains("widget.rb") && g.contains(":kind,")), "{gaps:?}");
+        folded
+    };
+    let owned = [
+        "class ConfigText\n  KINDS = { a: { fields: %w[x] } }.freeze\n\n  def fields(kind)\n    fields = KINDS.fetch(kind).fetch(:fields)\n    fields\n  end\nend\n",
+        "module Admin\n  class ConfigText\n    KINDS = %w[a]\n\n    def self.add(kind) = KINDS << kind\n  end\nend\n",
+    ];
+    for text in owned {
+        assert!(folds(text), "{text}");
+    }
+    let by_name = [
+        // No write of its own: `KINDS` may be an ancestor's, or the top level's.
+        "class ConfigText\n  def self.add(kind) = KINDS << kind\nend\n",
+        // Read before the body's write: Ruby has not defined the body's yet.
+        "class ConfigText\n  KINDS.push(\"a\")\n  KINDS = %w[a]\nend\n",
+        // A singleton class's own lookup.
+        "class ConfigText\n  KINDS = %w[a]\n\n  class << self\n    def add(kind) = KINDS << kind\n  end\nend\n",
+        // A qualified class inside another body may reopen another owner.
+        "module Wrapper\n  class Admin::ConfigText\n    KINDS = %w[a]\n\n    def self.add(kind) = KINDS << kind\n  end\nend\n",
+        // A path is not resolved here.
+        "class ConfigText\n  KINDS = %w[a]\n\n  def self.add(kind) = ConfigText::KINDS << kind\nend\n",
+        // A constant whose value may be the owned one: a mutation through
+        // it is a mutation of whatever it aliases.
+        "class ConfigText\n  KINDS = Operation::KINDS\n\n  def self.add(kind) = KINDS << kind\nend\n",
+    ];
+    for text in by_name {
+        assert!(!folds(text), "{text}");
+    }
+}
+
+/// Whether `attr`'s inclusion folded to exactly `values` (an
+/// `InclusionCall` reads the constant when the rule runs instead).
+fn folded(app: &roundhouse::App, model: &str, attr: &str, values: &[&str]) -> bool {
+    matches!(rules(app, model, attr).as_slice(), [ValidationRule::Inclusion { values: folded, .. }]
+        if folded.iter().map(|v| match v { Literal::Str { value } => value.as_str(), _ => "" }).eq(values.iter().copied()))
+}
+
+/// A variable that holds one element of a Hash constant (`label =
+/// CHANNELS.fetch(channel)`), or a mutation through one (`CHANNELS[:a] <<
+/// "!"`), may change that element, never which keys the Hash has: Ruby
+/// freezes a String key, and a Symbol never changes. The keys still fold
+/// into an inclusion's values, in the owner's own body and in another
+/// model. A list read the same way, a key written, and the whole Hash
+/// escaping or mutated leave the rule reading the constant when it runs.
+#[test]
+fn an_element_read_out_of_a_hash_keeps_its_keys_folding() {
+    let persona = "class Persona < ApplicationRecord
+  self.table_name = \"widgets\"
+  CHANNELS = { \"slack\" => \"Slack\", \"email\" => \"E-mail\" }.freeze
+  NAMES = %w[ana bia].freeze
+
+  validates :label, inclusion: { in: CHANNELS.keys }
+
+  def channel_label(channel)
+    label = CHANNELS.fetch(channel)
+    label
+  end
+end
+";
+    let model = "class Widget < ApplicationRecord
+  validates :label, inclusion: { in: Persona::CHANNELS.keys }
+  validates :name, inclusion: { in: Persona::NAMES }
+end
+";
+    let run = |other: &str| {
+        ingest(&[
+            ("app/models/persona.rb", persona),
+            ("app/models/widget.rb", model),
+            ("app/models/channels.rb", other),
+        ])
+    };
+    for other in [
+        "class Channels\n  def self.label(c)\n    label = Persona::CHANNELS.fetch(c)\n    label\n  end\nend\n",
+        "class Channels\n  def self.shout = Persona::CHANNELS[:slack] << \"!\"\nend\n",
+        "class Channels\n  def self.deep\n    x = Persona::CHANNELS.dig(:slack)\n    x\n  end\nend\n",
+    ] {
+        let (app, gaps) = run(other);
+        assert!(folded(&app, "Persona", "label", &["slack", "email"]), "{other} {gaps:?}");
+        assert!(folded(&app, "Widget", "label", &["slack", "email"]), "{other} {gaps:?}");
+        assert!(folded(&app, "Widget", "name", &["ana", "bia"]), "{other} {gaps:?}");
+    }
+    for other in [
+        // A key written: the keys change.
+        "class Channels\n  def self.add\n    Persona::CHANNELS[\"sms\"] = \"SMS\"\n  end\nend\n",
+        // The whole Hash escapes, or is mutated.
+        "class Channels\n  def self.all\n    all = Persona::CHANNELS\n    all\n  end\nend\n",
+        "class Channels\n  def self.add = Persona::CHANNELS.merge!(sms: \"SMS\")\nend\n",
+    ] {
+        let (app, gaps) = run(other);
+        assert!(!folded(&app, "Widget", "label", &["slack", "email"]), "{other} {gaps:?}");
+    }
+    // A list's element is part of the list's value: `NAMES[0] << "!"` changes it.
+    let (app, gaps) = run("class Channels\n  def self.shout = Persona::NAMES[0] << \"!\"\nend\n");
+    assert!(!folded(&app, "Widget", "name", &["ana", "bia"]), "{gaps:?}");
+    assert!(folded(&app, "Widget", "label", &["slack", "email"]), "{gaps:?}");
+}
