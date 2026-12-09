@@ -1750,6 +1750,21 @@ module ActionView
       end
     end
 
+    # ` value="…"` for a `form.date_field` with no `value:` on a datetime
+    # or date column (Rails 8.1.4's `DateField#render`): the column's
+    # stored text cut to its `%Y-%m-%d` date; none for nil.
+    def self.date_value_attr(value)
+      return "" if value.nil?
+      s = value.to_s
+      if s.empty?
+        ""
+      elsif s.length >= 10
+        %( value="#{html_escape(s[0, 10])}")
+      else
+        %( value="#{html_escape(s)}")
+      end
+    end
+
     # `s` lowercased when it holds `#` and six hex digits anywhere (the
     # Regexp is unanchored), else "#000000". Probes with `s[i, n]` and
     # `include?`, not the Regexp (no portable match?).

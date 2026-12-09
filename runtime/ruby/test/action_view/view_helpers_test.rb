@@ -539,6 +539,12 @@ class ViewHelpersTest < Minitest::Test
     assert_equal %( value="2026-11-01T00:00:00"), ViewHelpers.datetime_local_value_attr("2026-11-01")
   end
 
+  def test_date_value_attr_cuts_a_stored_time_to_its_date
+    assert_equal %( value="2026-11-01"), ViewHelpers.date_value_attr("2026-11-01 09:30:15.5")
+    assert_equal %( value="2026-11-01"), ViewHelpers.date_value_attr("2026-11-01")
+    assert_equal "", ViewHelpers.date_value_attr(nil)
+  end
+
   def test_datetime_local_value_attr_empty_for_nil
     assert_equal "", ViewHelpers.datetime_local_value_attr(nil)
     assert_equal "", ViewHelpers.datetime_local_value_attr("")

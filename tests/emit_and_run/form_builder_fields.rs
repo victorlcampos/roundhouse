@@ -55,7 +55,7 @@ fn number_range_search_and_telephone_fields_render() {
 fn a_builder_method_with_no_lowering_is_refused() {
     for field in [
         "<%= form.date_select :created_at %>",
-        "<%= form.date_field :created_at %>",
+        "<%= form.week_field :created_at %>",
         "<%= form.collection_select :title, Article.all, :id, :title %>",
         "<%= form.tel_field :title %>",
     ] {

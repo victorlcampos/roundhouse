@@ -2916,6 +2916,7 @@ end
         walked.push(super::view_paths::WalkedRoot { root: root.clone(), dir: views_dir, files });
     }
     app.views.extend(view_lookup.select(&app, dir, &walked, &ingested));
+    super::turbo_frame_layout::add(vfs, dir, &mut app)?;
 
     // Shared test-support modules — `test/test_helpers/*.rb`, mixed
     // into every test case by the app's own `test/test_helper.rb`
