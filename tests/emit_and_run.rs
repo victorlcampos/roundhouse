@@ -391,6 +391,8 @@ mod controller_test_case;
 mod assert_recognizes;
 #[path = "emit_and_run/assert_routing.rs"]
 mod assert_routing;
+#[path = "emit_and_run/test_folders.rs"]
+mod test_folders;
 #[path = "emit_and_run/class_new_constants.rs"]
 mod class_new_constants;
 #[path = "emit_and_run/missing_class_method.rs"]
@@ -22021,6 +22023,8 @@ mod validates_rule_gaps;
 
 #[path = "emit_and_run/render_partial_block.rs"]
 mod render_partial_block;
+#[path = "emit_and_run/partial_request_local.rs"]
+mod partial_request_local;
 
 #[path = "emit_and_run/python_route_format.rs"]
 mod python_route_format;
@@ -24004,3 +24008,5 @@ mod const_class_eval_defs;
 mod to_h_pairs_expect_array_app;
 #[path = "emit_and_run/to_h_pairs_expect_array.rs"]
 mod to_h_pairs_expect_array;
+#[path = "emit_and_run/previously_was_unchanged_column.rs"]
+mod previously_was_unchanged_column;
