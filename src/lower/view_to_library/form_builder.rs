@@ -183,6 +183,8 @@ pub(super) fn emit_form_builder_inline(
         FormBuilderMethod::ColorField => {
             emit_color_field(positional.first().copied(), opts.as_slice(), binding, ctx)
         }
+        FormBuilderMethod::CollectionCheckBoxes => emit_collection_check_boxes(binding, args, None, ctx),
+        FormBuilderMethod::DateField => emit_date_field(positional.first().copied(), opts.as_slice(), binding, ctx),
         FormBuilderMethod::DatetimeLocalField => {
             emit_datetime_local_field(positional.first().copied(), opts.as_slice(), binding, ctx)
         }
@@ -1783,6 +1785,7 @@ pub(super) fn emit_form_builder_block_inline(
         FormBuilderMethod::FieldsFor => {
             emit_fields_for(binding, &positional, opts.as_slice(), params, body, ctx)
         }
+        FormBuilderMethod::CollectionCheckBoxes => Some(emit_collection_check_boxes(binding, args, Some(block), ctx)),
         // Lexxy's editor takes a block — its children, campfire's
         // `<lexxy-prompt>` for mentions. Trix's helper takes none.
         FormBuilderMethod::RichTextArea if ctx.lexxy && !binding.recordless => Some(emit_rich_text_area(
@@ -2296,6 +2299,213 @@ fn emit_datetime_local_field(
     }
     push_input_tail(&mut parts, "datetime-local", None, binding, field_str, opts);
     vec![accumulator_append_call(string_interp(parts), ctx)]
+}
+
+/// `<input type="date" …>` — Rails' `Tags::DateField`. A String literal
+/// `value:` (or nil) is an attribute like any other; a String computed at
+/// render is written as given and a Date as `%Y-%m-%d`
+/// (`ActiveSupport.format_db_date`), nil writing none. With no `value:`, a
+/// datetime or date column's text is cut to its date
+/// (`date_value_attr`) and a string column's written as given. Analyze
+/// refuses the rest (`date_field_refusal`).
+fn emit_date_field(field: Option<&Expr>, opts: &[(Expr, Expr)], binding: &FormBuilderBinding, ctx: &ViewCtx) -> Vec<Expr> {
+    use crate::lower::DateFieldValue;
+    let Some(field_sym) = field_symbol(field) else {
+        return vec![accumulator_append_call(lit_str(String::new()), ctx)];
+    };
+    let field_str = field_sym.as_str();
+    let opts = &default_type_opt(opts, "date");
+    let mut parts = vec![InterpPart::Text { value: "<input".to_string() }];
+    match value_opt_position(opts) {
+        Some(at) => {
+            let given = opts[at].1.clone();
+            match crate::lower::date_field_value(&given) {
+                Some(DateFieldValue::Text) => {
+                    append_attrs_with_value(&mut parts, opts, Some(at), view_helpers_call("value_attr", vec![given]))
+                }
+                Some(DateFieldValue::Date) => {
+                    let mut text = Expr::new(
+                        Span::synthetic(),
+                        ExprNode::Send {
+                            recv: Some(Expr::new(
+                                Span::synthetic(),
+                                ExprNode::Const { path: vec![Symbol::from("ActiveSupport")] },
+                            )),
+                            method: Symbol::from("format_db_date"),
+                            args: vec![given],
+                            block: None,
+                            parenthesized: true,
+                        },
+                    );
+                    text.ty = Some(crate::ty::Ty::Union { variants: vec![crate::ty::Ty::Str, crate::ty::Ty::Nil].into() });
+                    append_attrs_with_value(&mut parts, opts, Some(at), view_helpers_call("value_attr", vec![text]))
+                }
+                // A literal, or one analyze refused.
+                _ => append_attr_parts(&mut parts, opts),
+            }
+        }
+        None => {
+            let is_time = ctx
+                .time_columns
+                .get(binding.metadata_class(ctx).unwrap_or(""))
+                .is_some_and(|names| names.contains(field_str));
+            let helper = if is_time { "date_value_attr" } else { "value_attr" };
+            let read = field_value_read(binding, field_sym.clone(), ctx);
+            append_attrs_with_value(&mut parts, opts, None, view_helpers_call(helper, vec![read]));
+        }
+    }
+    push_input_tail(&mut parts, "date", None, binding, field_str, opts);
+    vec![accumulator_append_call(string_interp(parts), ctx)]
+}
+
+/// `form.collection_check_boxes :f, collection, :value_m, :text_m` — Rails'
+/// `Tags::CollectionCheckBoxes`: the hidden `f[]` companion, then per item
+/// a box named `model[f][]`, its id suffixed with the item's value and
+/// checked when the record's `f` holds that value (compared as text, as
+/// `default_html_options_for_collection` does), and its label. A block
+/// takes the item builder: its `check_box`, `label`, `text`, `value` and
+/// `object` are rewritten to the item's markup and reads, and the block is
+/// walked once per item. What the lowering can't model,
+/// `collection_check_boxes_gap` names and analyze refuses. The id suffix
+/// is the value escaped, as the radio button's is, where Rails strips the
+/// characters an id can't hold; a field with errors is not wrapped.
+fn emit_collection_check_boxes(binding: &FormBuilderBinding, args: &[Expr], block: Option<&Expr>, ctx: &ViewCtx) -> Vec<Expr> {
+    let ([field, collection, value_m, text_m], None) = (args, crate::lower::collection_check_boxes_gap(args, block)) else {
+        return vec![accumulator_append_call(lit_str(String::new()), ctx)];
+    };
+    let name_of = |e: &Expr| match &*e.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().to_string(),
+        ExprNode::Lit { value: Literal::Str { value } } => value.clone(),
+        _ => String::new(),
+    };
+    let (field_str, value_m, text_m) = (name_of(field), name_of(value_m), name_of(text_m));
+    let model_name = &binding.model_name;
+    let name = if model_name.is_empty() { format!("{field_str}[]") } else { format!("{model_name}[{field_str}][]") };
+    let id = super::field_id(&binding.id_prefix, model_name, &field_str);
+    let autocomplete = if ctx.hidden_autocomplete { " autocomplete=\"off\"" } else { "" };
+    let mut out = vec![accumulator_append_call(
+        lit_str(format!("<input type=\"hidden\" name=\"{name}\" value=\"\"{autocomplete} />")),
+        ctx,
+    )];
+
+    let item = Symbol::from("rh_cb_item");
+    let value = Symbol::from("rh_cb_value");
+    let value_text = || view_helpers_call("html_escape", vec![to_s(super::var_ref(value.clone()))]);
+    let field_read = field_value_read(binding, Symbol::from(field_str.as_str()), ctx);
+    let held = Symbol::from("rh_cb_held");
+    let matches_value = Expr::new(
+        Span::synthetic(),
+        ExprNode::Lambda {
+            params: vec![held.clone()],
+            rest_param: None,
+            extra_params: Vec::new(),
+            block_param: None,
+            block_locals: Vec::new(),
+            body: send(Some(to_s(super::var_ref(held))), "==", vec![to_s(super::var_ref(value.clone()))], None, false),
+            block_style: Default::default(),
+        },
+    );
+    let checked = Expr::new(
+        Span::synthetic(),
+        ExprNode::If {
+            cond: send(Some(field_read), "any?", Vec::new(), Some(matches_value), false),
+            then_branch: lit_str(" checked=\"checked\"".to_string()),
+            else_branch: lit_str(String::new()),
+        },
+    );
+    // `CheckBoxBuilder#check_box(extra)`: the extra html options, then the box's own.
+    let check_box = |extra: Option<&Expr>| {
+        let mut parts = vec![InterpPart::Text { value: "<input".to_string() }];
+        if let Some(extra) = extra {
+            parts.push(InterpPart::Expr { expr: view_helpers_call("render_attrs", vec![extra.clone()]) });
+        }
+        parts.extend([
+        InterpPart::Text { value: " type=\"checkbox\" value=\"".to_string() },
+        InterpPart::Expr { expr: value_text() },
+        InterpPart::Text { value: "\"".to_string() },
+        InterpPart::Expr { expr: checked.clone() },
+        InterpPart::Text { value: format!(" name=\"{name}\" id=\"{id}_") },
+        InterpPart::Expr { expr: value_text() },
+        InterpPart::Text { value: "\" />".to_string() },
+        ]);
+        string_interp(parts)
+    };
+    let text_read = || send(Some(super::var_ref(item.clone())), &text_m, Vec::new(), None, false);
+    let label = string_interp(vec![
+        InterpPart::Text { value: format!("<label for=\"{id}_") },
+        InterpPart::Expr { expr: value_text() },
+        InterpPart::Text { value: "\">".to_string() },
+        InterpPart::Expr { expr: view_helpers_call("html_escape", vec![to_s(text_read())]) },
+        InterpPart::Text { value: "</label>".to_string() },
+    ]);
+    let safe = |e: Expr| send(Some(e), "html_safe", Vec::new(), None, false);
+    let body = match block.map(|b| &*b.node) {
+        Some(ExprNode::Lambda { params, body, .. }) => {
+            let param = params[0].as_str();
+            rewrite_item_reads(body, param, &|reader, args| match reader {
+                "check_box" | "checkbox" => safe(check_box(args.first())),
+                "label" => safe(label.clone()),
+                "text" => text_read(),
+                "value" => super::var_ref(value.clone()),
+                _ => super::var_ref(item.clone()),
+            })
+        }
+        // Rails' `render_component`: the box and its label.
+        _ => {
+            let buf = Symbol::from("_buf");
+            let append = |e: Expr| {
+                Expr::new(
+                    Span::synthetic(),
+                    ExprNode::Assign {
+                        target: crate::expr::LValue::Var { id: VarId(0), name: buf.clone() },
+                        value: send(Some(super::var_ref(buf.clone())), "+", vec![to_s(e)], None, false),
+                    },
+                )
+            };
+            Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![append(safe(check_box(None))), append(safe(label.clone()))] })
+        }
+    };
+    let bind_value = Expr::new(
+        Span::synthetic(),
+        ExprNode::Assign {
+            target: crate::expr::LValue::Var { id: VarId(0), name: value.clone() },
+            value: send(Some(super::var_ref(item.clone())), &value_m, Vec::new(), None, false),
+        },
+    );
+    let each = send(
+        Some(collection.clone()),
+        "each",
+        Vec::new(),
+        Some(Expr::new(
+            Span::synthetic(),
+            ExprNode::Lambda {
+                params: vec![item.clone()],
+                rest_param: None,
+                extra_params: Vec::new(),
+                block_param: None,
+                block_locals: Vec::new(),
+                body: Expr::new(Span::synthetic(), ExprNode::Seq { exprs: vec![bind_value, body] }),
+                block_style: Default::default(),
+            },
+        )),
+        false,
+    );
+    out.extend(walk_body(&each, ctx));
+    out
+}
+
+/// `body` with each `<param>.<reader>(args)` replaced by `with(reader, args)`,
+/// the arguments rewritten first.
+fn rewrite_item_reads(body: &Expr, param: &str, with: &dyn Fn(&str, &[Expr]) -> Expr) -> Expr {
+    if let ExprNode::Send { recv: Some(r), method, args, block: None, .. } = &*body.node
+        && matches!(&*r.node, ExprNode::Var { name, .. } if name.as_str() == param)
+    {
+        let args: Vec<Expr> = args.iter().map(|a| rewrite_item_reads(a, param, with)).collect();
+        return with(method.as_str(), &args);
+    }
+    let mut out = body.clone();
+    out.node.for_each_child_mut(&mut |c| *c = rewrite_item_reads(c, param, with));
+    out
 }
 
 /// `<expr>.to_s` — the coercion the escape helpers expect.

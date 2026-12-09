@@ -1000,6 +1000,15 @@ pub enum FormBuilderMethod {
     /// is formatted; the calls whose value the lowering can't format are
     /// refused at analyze (`unlowered_form_builder_calls`).
     DatetimeLocalField,
+    /// `date_field`: `Tags::DateField`, the same `DatetimeField#render`
+    /// formatting `%Y-%m-%d`. A String `value:` is written as given and a
+    /// Date's formatted (`date_field_value`); the column read is the
+    /// datetime-local one cut to the date. Analyze refuses the rest.
+    DateField,
+    /// `collection_check_boxes :f, collection, :value, :text` (and its
+    /// block form over the item builder): `Tags::CollectionCheckBoxes`.
+    /// What the lowering models is `collection_check_boxes_gap`'s to say.
+    CollectionCheckBoxes,
     FileField,
     RichTextArea,
     /// `form.fields_for :settings, obj do |nested| … end` — Rails'
@@ -1223,6 +1232,8 @@ pub fn classify_form_builder_method(method: &str) -> Option<FormBuilderMethod> {
         "telephone_field" | "phone_field" => Some(FormBuilderMethod::TelephoneField),
         "color_field" => Some(FormBuilderMethod::ColorField),
         "datetime_local_field" => Some(FormBuilderMethod::DatetimeLocalField),
+        "date_field" => Some(FormBuilderMethod::DateField),
+        "collection_check_boxes" | "collection_checkboxes" => Some(FormBuilderMethod::CollectionCheckBoxes),
         // The INPUT TAG only. Receiving the upload is Active Storage,
         // which is deferred by design — but rendering `<input
         // type="file">` needs none of it, and without this the call
@@ -1266,9 +1277,114 @@ impl FormBuilderMethod {
                 | FormBuilderMethod::TelephoneField
                 | FormBuilderMethod::ColorField
                 | FormBuilderMethod::DatetimeLocalField
+                | FormBuilderMethod::DateField
                 | FormBuilderMethod::FileField
         )
     }
+}
+
+/// What a `form.date_field … value: v` writes, read off `v`'s type: Rails'
+/// `DatetimeField#datetime_value` writes a String as given and formats
+/// anything else with `strftime("%Y-%m-%d")` (nil writes no attribute).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateFieldValue {
+    /// A String literal or `nil`: an attribute like any other option.
+    Literal,
+    /// A String (or nil) computed at render: written as given.
+    Text,
+    /// A Date (or nil): its `%Y-%m-%d` text.
+    Date,
+}
+
+/// `None` when the value is neither (a Time, an untyped read): analyze
+/// refuses those (`unlowered_form_builder_calls`).
+pub fn date_field_value(v: &Expr) -> Option<DateFieldValue> {
+    use crate::ty::Ty;
+    if matches!(&*v.node, ExprNode::Lit { value: Literal::Str { .. } | Literal::Nil }) {
+        return Some(DateFieldValue::Literal);
+    }
+    let all = |pred: &dyn Fn(&Ty) -> bool| match v.ty.as_ref()? {
+        Ty::Union { variants } => variants.iter().all(|t| matches!(t, Ty::Nil) || pred(t)).then_some(()),
+        t => pred(t).then_some(()),
+    };
+    if all(&|t| matches!(t, Ty::Str)).is_some() {
+        Some(DateFieldValue::Text)
+    } else if all(&|t| matches!(t, Ty::Date)).is_some() {
+        Some(DateFieldValue::Date)
+    } else {
+        None
+    }
+}
+
+/// The item builder's readers a `collection_check_boxes` block may call
+/// (`CollectionHelpers::Builder` and `CheckBoxBuilder`), each with no
+/// arguments (the box also takes its extra html options): the box, its
+/// label, and the item's text, value and object.
+pub const COLLECTION_ITEM_READERS: &[&str] = &["check_box", "checkbox", "label", "text", "value", "object"];
+
+/// Why the lowering can't write Rails' markup for a
+/// `form.collection_check_boxes` call, or `None` when it can: the field, a
+/// collection, and the value and text methods as Symbols, with no options
+/// (`checked:`, `include_hidden:`, html options and the rest change the
+/// markup), and a block, when given, of one parameter read only through
+/// `COLLECTION_ITEM_READERS`.
+pub fn collection_check_boxes_gap(args: &[Expr], block: Option<&Expr>) -> Option<String> {
+    let sym = |e: &Expr| matches!(&*e.node, ExprNode::Lit { value: Literal::Sym { .. } | Literal::Str { .. } });
+    match args {
+        [field, _, value, text] if sym(field) && sym(value) && sym(text) => {}
+        [field, _, value, text, ..] if sym(field) && sym(value) && sym(text) => {
+            return Some("options and html options rewrite the boxes Rails renders, which the lowering doesn't model".into());
+        }
+        _ => return Some("the field, value method and text method are not all Symbols".into()),
+    }
+    let Some(block) = block else { return None };
+    let ExprNode::Lambda { params, extra_params, rest_param: None, block_param: None, body, .. } = &*block.node else {
+        return Some("the block is not a plain block".into());
+    };
+    let [item] = params.as_slice() else {
+        return Some("the block does not take the item builder as its one parameter".into());
+    };
+    if !extra_params.is_empty() {
+        return Some("the block does not take the item builder as its one parameter".into());
+    }
+    // The keys `Tags::CheckBox#render` assigns over the caller's (`type`,
+    // `value`, `checked`, name and id) would land twice; a Hash read at
+    // render is taken as it comes, its attributes written ahead of the box's.
+    fn extra_box_options(e: &Expr) -> bool {
+        match &*e.node {
+            ExprNode::Hash { entries, .. } => entries.iter().all(|(k, _)| {
+                !matches!(&*k.node, ExprNode::Lit { value: Literal::Sym { value } }
+                    if matches!(value.as_str(), "type" | "value" | "checked" | "name" | "id" | "multiple"))
+            }),
+            _ => true,
+        }
+    }
+    fn reads_only(e: &Expr, item: &str) -> bool {
+        match &*e.node {
+            ExprNode::Send { recv: Some(r), method, args, block: None, .. }
+                if matches!(&*r.node, ExprNode::Var { name, .. } if name.as_str() == item) =>
+            {
+                match method.as_str() {
+                    // `check_box(extra_html_options)`: Rails merges them before the box's own.
+                    "check_box" | "checkbox" => match args.as_slice() {
+                        [] => true,
+                        [extra] => extra_box_options(extra) && reads_only(extra, item),
+                        _ => false,
+                    },
+                    m => args.is_empty() && COLLECTION_ITEM_READERS.contains(&m),
+                }
+            }
+            ExprNode::Var { name, .. } if name.as_str() == item => false,
+            _ => {
+                let mut ok = true;
+                e.node.for_each_child(&mut |c| ok = ok && reads_only(c, item));
+                ok
+            }
+        }
+    }
+    (!reads_only(body, item.as_str())).then(|| {
+        format!("the block uses its builder beyond {}", COLLECTION_ITEM_READERS.join(", "))
+    })
 }
 
 /// Split a FormBuilder method's positional args into its two
