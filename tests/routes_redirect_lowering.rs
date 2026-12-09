@@ -430,3 +430,35 @@ fn a_path_option_replaces_a_positional_location() {
     );
 }
 
+
+
+/// A block parameter whose name starts with `_` is unused, as Ruby's convention says, and a block whose value is a
+/// call of a lambda the route file holds in a local is that lambda's body with its parameters bound: the aboard app's
+/// `with_query.("/workstreams", request)` (card #15539). `status:` beside the block stays the route's status.
+#[test]
+fn a_block_calling_a_route_file_lambda_is_served() {
+    let app = app_with(
+        "  get \"/reports\", to: \"reports#index\"\n  with_query = ->(path, request) { request.query_string.present? ? \"#{path}?#{request.query_string}\" : path }\n  get \"/old\", to: redirect { |_params, request| with_query.(\"/reports\", request) }\n  get \"/old/:tag\", constraints: { tag: /[^\\/]+/ }, to: redirect { |params, request| with_query.(\"/reports/#{params[:tag]}\", request) }\n  post \"/old/:tag/cards\", constraints: { tag: /[^\\/]+/ }, to: redirect(status: 307) { |params, request| with_query.(\"/reports/#{params[:tag]}/cards\", request) }\n",
+    );
+    let emitted = redirect_controller(&app);
+    assert!(served(&app, "/old"), "an unused `_params`: {:?}", app.routes.entries);
+    assert!(served(&app, "/old/:tag") && served(&app, "/old/:tag/cards"), "{:?}", app.routes.entries);
+    assert!(emitted.contains("with_query_path = \"/reports\""), "the argument is bound to the parameter; got:\n{emitted}");
+    assert!(emitted.contains("status: :temporary_redirect"), "the 307 beside the block; got:\n{emitted}");
+    assert!(!emitted.contains("with_query."), "the lambda is read in place; got:\n{emitted}");
+}
+
+/// A lambda the call cannot be read in place of stays an unserved route: one that reads a local of the route file,
+/// one called with another count of arguments, one with an optional parameter, and a `_` parameter the body reads.
+#[test]
+fn a_lambda_the_redirect_cannot_read_in_place_is_not_served() {
+    for (lambda, block) in [
+        ("prefix = \"/reports\"\n  with_query = ->(path) { \"#{prefix}#{path}\" }", "{ |_, request| with_query.(\"/x\") }"),
+        ("with_query = ->(path, request) { path }", "{ |_, request| with_query.(\"/reports\") }"),
+        ("with_query = ->(path, request = nil) { path }", "{ |_, request| with_query.(\"/reports\", request) }"),
+        ("with_query = ->(path) { path }", "{ |_params, request| with_query.(\"/reports/#{_params[:id]}\") }"),
+    ] {
+        let app = app_with(&format!("  get \"/reports\", to: \"reports#index\"\n  {lambda}\n  get \"/old\", to: redirect {block}\n"));
+        assert!(!served(&app, "/old"), "{lambda} / {block}: {:?}", app.routes.entries);
+    }
+}

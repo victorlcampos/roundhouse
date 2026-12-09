@@ -6805,6 +6805,45 @@ end
         .assert_passes();
 }
 
+/// A redirect block that calls a lambda the route file holds in a local, as the aboard app keeps its old
+/// `/loops/tags` addresses (card #15539): the lambda's body answers with its parameters bound, `_params` is an unused
+/// parameter, `ERB::Util.url_encode` escapes the segment, and `status: 307` beside the block keeps a POST a POST.
+/// Each expectation is what Rails 8.1.4 answers for the same routes.
+#[test]
+fn a_redirect_block_calling_a_route_file_lambda_redirects() {
+    emit_and_run::real_blog()
+        .edit(
+            "config/routes.rb",
+            "  root \"articles#index\"\n",
+            "  root \"articles#index\"\n  with_query = ->(path, request) { request.query_string.present? ? \"#{path}?#{request.query_string}\" : path }\n  get \"old/tags\", to: redirect { |_params, request| with_query.(\"/articles\", request) }\n  get \"old/tags/:tag\", constraints: { tag: /[^\\/]+/ },\n      to: redirect { |params, request| with_query.(\"/articles/#{ERB::Util.url_encode(params[:tag])}\", request) }\n  post \"old/tags/:tag/cards\", constraints: { tag: /[^\\/]+/ },\n       to: redirect(status: 307) { |params, request| with_query.(\"/articles/#{ERB::Util.url_encode(params[:tag])}/cards\", request) }\n",
+        )
+        .write(
+            "test/controllers/lambda_redirects_controller_test.rb",
+            r#"require "test_helper"
+
+class LambdaRedirectsControllerTest < ActionDispatch::IntegrationTest
+  test "the lambda builds the location" do
+    get "/old/tags"
+    assert_response 301
+    assert_redirected_to "/articles"
+    get "/old/tags?sort=new"
+    assert_redirected_to "/articles?sort=new"
+    get "/old/tags/a%20b"
+    assert_response 301
+    assert_redirected_to "/articles/a%20b"
+    get "/old/tags/x?page=2"
+    assert_redirected_to "/articles/x?page=2"
+    post "/old/tags/x/cards?page=2"
+    assert_response 307
+    assert_redirected_to "/articles/x/cards?page=2"
+  end
+end
+"#,
+        )
+        .run_test("test/controllers/lambda_redirects_controller_test.rb")
+        .assert_passes();
+}
+
 /// A path parameter is percent-decoded the way Rails' router decodes it
 /// (`CGI.unescapeURIComponent`): `%20` is a space, `%2F`/`%2f` a slash
 /// inside the one segment, `%25` a percent, and a `+` stays a `+`. A

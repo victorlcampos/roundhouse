@@ -2831,8 +2831,12 @@ fn redirect_literal(node: &Node<'_>) -> Option<(String, u16, bool)> {
 }
 
 /// `redirect { |params, request| "/path" }` when the block returns a
-/// string. One or two block parameters are accepted. A block that does
-/// not return a string stays unsupported.
+/// string. One or two block parameters are accepted, and a parameter
+/// whose name starts with `_` when the body does not read it
+/// (`|_params, request|`). A block whose whole value is a call of a
+/// lambda the route file holds in a local (`with_query.("/x", request)`)
+/// is read as that lambda's body, its parameters bound to the arguments.
+/// A block that does not return a string stays unsupported.
 fn redirect_block(block: ruby_prism::BlockNode<'_>, status: u16) -> Option<(String, u16)> {
     let params = block.parameters().and_then(|params| params.as_block_parameters_node());
     let names = params
@@ -2845,11 +2849,17 @@ fn redirect_block(block: ruby_prism::BlockNode<'_>, status: u16) -> Option<(Stri
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    if names.len() > 2 || names.iter().any(|name| name != "_" && name != "params" && name != "request" && name != "req") {
-        return None;
-    }
     let body = block.body()?;
     let source = super::expr::ingest_expr(&body, "<redirect>").ok()?;
+    let read = reads_of(&source);
+    if names.len() > 2
+        || names.iter().any(|name| {
+            !matches!(name.as_str(), "_" | "params" | "request" | "req") && !(name.starts_with('_') && !read.contains(name.as_str()))
+        })
+    {
+        return None;
+    }
+    let source = inline_local_lambda(source)?;
     if !redirect_expression_is_string(&source) {
         return None;
     }
@@ -2858,6 +2868,88 @@ fn redirect_block(block: ruby_prism::BlockNode<'_>, status: u16) -> Option<(Stri
     // parameter named `req` is the same object.
     rendered = rendered.replace("req.", "request.");
     Some((format!("\u{0}{rendered}"), status))
+}
+
+/// The local names `expr` reads.
+fn reads_of(expr: &crate::expr::Expr) -> HashSet<String> {
+    fn walk<'a>(expr: &'a crate::expr::Expr, out: &mut HashSet<String>) {
+        if let crate::expr::ExprNode::Var { name, .. } = &*expr.node {
+            out.insert(name.as_str().to_string());
+        }
+        expr.node.for_each_child(&mut |child| walk(child, out));
+    }
+    let mut out = HashSet::default();
+    walk(expr, &mut out);
+    out
+}
+
+/// `with_query.("/workstreams", request)` as the body of the lambda the route file assigned to `with_query`
+/// (`with_query = ->(path, request) { … }`), each parameter bound to its argument: a parameter given a local of its
+/// own name reads it as it is, any other is assigned first, under a name of the lambda's (`with_query_path`). Only a
+/// lambda of plain required parameters whose body reads nothing but them, called with as many plain arguments. The
+/// expression as it is when it is no such call; `None` when it calls such a local but not in that shape.
+fn inline_local_lambda(expr: crate::expr::Expr) -> Option<crate::expr::Expr> {
+    use crate::expr::{Expr, ExprNode, LValue};
+    let ExprNode::Send { recv: Some(recv), method, args, block: None, .. } = &*expr.node else { return Some(expr) };
+    let ExprNode::Var { name: local, .. } = &*recv.node else { return Some(expr) };
+    if method.as_str() != "call" {
+        return Some(expr);
+    }
+    let Some(eval::RVal::Lambda(lambda_source)) = eval::get(local.as_str()) else { return Some(expr) };
+    let parsed = super::prism::parse(lambda_source.as_bytes(), "<redirect>");
+    let root = parsed.node();
+    let stmts: Vec<Node<'_>> = root.as_program_node()?.statements().body().iter().collect();
+    let [lambda] = stmts.as_slice() else { return None };
+    let lambda = super::expr::ingest_expr(lambda, "<redirect>").ok()?;
+    let ExprNode::Lambda { params, rest_param: None, extra_params, block_param: None, block_locals, body, .. } = *lambda.node else {
+        return None;
+    };
+    (extra_params.is_empty() && block_locals.is_empty() && params.len() == args.len()).then_some(())?;
+    // A splat or a keyword argument is not one argument per parameter.
+    args.iter()
+        .all(|arg| !matches!(&*arg.node, ExprNode::Splat { .. } | ExprNode::KeywordSplat { .. } | ExprNode::Hash { .. }))
+        .then_some(())?;
+    // Reparsed alone, a local of the route file the lambda reads (`prefix`) is a call on self.
+    let free = reads_of(&body);
+    (free.iter().all(|name| params.iter().any(|p| p.as_str() == name)) && !calls_on_self(&body)).then_some(())?;
+    let arg_reads: HashSet<String> = args.iter().flat_map(reads_of).collect();
+    let mut body = body;
+    let mut exprs = Vec::new();
+    for (param, arg) in params.iter().zip(args) {
+        if matches!(&*arg.node, ExprNode::Var { name, .. } if name == param) {
+            continue;
+        }
+        let bound = format!("{}_{}", local.as_str(), param.as_str());
+        (!arg_reads.contains(&bound) && !free.contains(&bound)).then_some(())?;
+        let bound = Symbol::from(bound.as_str());
+        rename_var(&mut body, param, &bound);
+        exprs.push(Expr::new(
+            arg.span,
+            ExprNode::Assign { target: LValue::Var { id: crate::ident::VarId(0), name: bound }, value: arg.clone() },
+        ));
+    }
+    if exprs.is_empty() {
+        return Some(body);
+    }
+    exprs.push(body);
+    Some(Expr::new(expr.span, ExprNode::Seq { exprs }))
+}
+
+/// Whether `expr` calls a method with no receiver.
+fn calls_on_self(expr: &crate::expr::Expr) -> bool {
+    let mut found = matches!(&*expr.node, crate::expr::ExprNode::Send { recv: None, .. });
+    expr.node.for_each_child(&mut |child| found |= calls_on_self(child));
+    found
+}
+
+/// Every read of the local `from` in `expr`, read as `to`.
+fn rename_var(expr: &mut crate::expr::Expr, from: &Symbol, to: &Symbol) {
+    if let crate::expr::ExprNode::Var { name, .. } = &mut *expr.node {
+        if name == from {
+            *name = to.clone();
+        }
+    }
+    expr.node.for_each_child_mut(&mut |child| rename_var(child, from, to));
 }
 
 /// `status:` on `redirect`. An integer is the code. A symbol is read
@@ -3832,6 +3924,8 @@ mod eval {
         /// A regex literal (`slug_format = /[a-z0-9-]+/`), with whether it carries
         /// modifiers (`/i`, `/x`, `/m`) the lowered constraint does not carry.
         Regex { source: String, unsupported_modifiers: bool },
+        /// `with_query = ->(path, request) { … }`: the lambda's source, which a redirect block may call.
+        Lambda(String),
         Unknown,
     }
 
@@ -3921,6 +4015,9 @@ mod eval {
 
     /// Evaluate `node`; `None` for anything outside the slice.
     pub(super) fn value(node: &Node<'_>) -> Option<RVal> {
+        if let Some(lambda) = node.as_lambda_node() {
+            return Some(RVal::Lambda(String::from_utf8_lossy(lambda.location().as_slice()).into_owned()));
+        }
         if let Some(s) = node.as_string_node() {
             return Some(RVal::Str(String::from_utf8_lossy(s.unescaped()).into_owned()));
         }
