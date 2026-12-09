@@ -55,9 +55,10 @@ while lines.length < 2 && Time.now < deadline
 end
 Process.kill("KILL", child)
 Process.wait(child)
+# The payload as Action Cable encodes it: ActiveSupport::JSON escapes `<` and `>`.
 want = [
-  'room_1 {"body":"<b>hi</b>"}',
-  'articles "<turbo-stream action=\"append\"></turbo-stream>"',
+  'room_1 {"body":"\u003cb\u003ehi\u003c/b\u003e"}',
+  'articles "\u003cturbo-stream action=\"append\"\u003e\u003c/turbo-stream\u003e"',
 ]
 raise "the other process got #{lines.inspect}, not #{want.inspect}" unless lines == want
 
@@ -73,7 +74,7 @@ puts "solid_cable crossed processes"
 
 #[test]
 fn solid_cable_carries_broadcasts_between_processes_through_the_cable_database() {
-    let run = emit_and_run::real_blog().run_ruby_env(CROSS_PROCESS, &[("RAILS_ENV", "production")]);
+    let run = emit_and_run::real_blog().run_ruby_env(CROSS_PROCESS, &[("RAILS_ENV", "production"), ("BLOG_DB", "")]);
     run.assert_passes();
     assert!(run.stdout.contains("solid_cable crossed processes"), "{}", run.stdout);
 }
