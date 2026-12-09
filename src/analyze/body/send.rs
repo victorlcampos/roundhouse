@@ -4392,10 +4392,10 @@ pub(super) fn array_method(method: &Symbol, elem: &Ty, block_ret: Option<&Ty>) -
         // `with_object` is the enumerator's `each_with_object` (`each_cons(2).with_object([])`).
         "inject" | "reduce" | "each_with_object" | "with_object" => Ty::Untyped,
         "to_sentence" => Ty::Str,
-        // `Array#to_h { |elem| [k, v] }` — block returns a [k, v]
-        // tuple; result is Hash<k, v>. We approximate as Hash<elem, elem>
-        // when the block's tuple types aren't tracked at this layer;
-        // refine when fixture demands richer tuple-element typing.
+        // `Array#to_h { |elem| [k, v] }` — the block answers a [k, v]
+        // pair; result is Hash<k, v>. The send walker reads a literal
+        // pair as a Tuple (`to_h_pair_ty`); any other Array the block
+        // answers is approximated as Hash<elem, elem>.
         // Not keyed by `elem` without a block: each element is the [key, value]
         // pair, and `h = h.sort_by { … }.to_h` nested the pair one level per round.
         "to_h" => match block_ret.or(Some(elem)) {
@@ -4594,13 +4594,27 @@ pub(super) fn hash_method(
                 _ => unknown(),
             }
         }
-        // `Hash#to_h` is identity (returns self when called without a
-        // block; with a block, transforms entries — same shape).
-        // Common in controller bodies: `params.expect(...).to_h` to
-        // strip the strong-params wrapper.
-        "to_h" => Ty::Hash {
-            key: std::sync::Arc::new(key.clone()),
-            value: std::sync::Arc::new(value.clone()),
+        // `Hash#to_h` without a block is identity. Common in controller
+        // bodies: `params.expect(...).to_h` to strip the strong-params
+        // wrapper. With a block, each `|k, v|` entry becomes the
+        // `[nk, nv]` pair the block answers, as `Array#to_h` reads it.
+        "to_h" => match block_ret {
+            None => Ty::Hash {
+                key: std::sync::Arc::new(key.clone()),
+                value: std::sync::Arc::new(value.clone()),
+            },
+            Some(Ty::Tuple { elems }) if elems.len() == 2 => Ty::Hash {
+                key: std::sync::Arc::new(elems[0].clone()),
+                value: std::sync::Arc::new(elems[1].clone()),
+            },
+            Some(Ty::Array { elem: inner }) => Ty::Hash {
+                key: std::sync::Arc::new((**inner).clone()),
+                value: std::sync::Arc::new((**inner).clone()),
+            },
+            Some(_) => Ty::Hash {
+                key: std::sync::Arc::new(unknown()),
+                value: std::sync::Arc::new(unknown()),
+            },
         },
         // `Hash#map` / `Hash#collect` returns an Array — block yields
         // (k, v) and returns some U; result is Array[U].

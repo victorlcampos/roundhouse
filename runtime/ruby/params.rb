@@ -46,6 +46,19 @@ module Params
     out
   end
 
+  # `params.expect(key: [])`: the Array of scalars under `key`, each as the
+  # String a request carries. Rails' `permit` keeps the key only when it
+  # holds an Array of scalars, and `expect` then raises ParameterMissing on
+  # what is left blank: an absent key, any other value, or an empty Array.
+  def self.expect_scalars(params, key)
+    unless Params.scalar_list_provided(params, key)
+      raise(ActionController::ParameterMissing.new(key))
+    end
+    out = Params.scalar_list(params, key)
+    raise(ActionController::ParameterMissing.new(key)) if out.empty?
+    out
+  end
+
   def self.filtered_values(sub, fields, children, modes)
     filtered = Params.allowed_scalars(sub, fields)
     children.each do |key, allowed|

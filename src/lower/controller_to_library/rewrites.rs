@@ -2566,7 +2566,7 @@ pub(super) fn rewrite_params(expr: &Expr) -> Expr {
         {
             let [arg] = args.as_slice() else { return None };
             let ExprNode::Hash { entries, .. } = &*arg.node else { return None };
-            params_expect_array(entries, e.span)
+            params_expect_scalars(entries, e.span).or_else(|| params_expect_array(entries, e.span))
         }
         // Not left to the emitter's typed key coercion: a guard or filter body spliced in after analysis reaches it with `@params` typed as the controller's ivar, not the String-keyed store.
         ExprNode::Send { recv: Some(recv), method, args, block: None, parenthesized }
@@ -3865,6 +3865,9 @@ fn rewrite_expect(
         }
         // Single-keyword-hash form → @params.require(:k).permit(:f1, :f2, ...)
         if let ExprNode::Hash { entries, .. } = &*arg.node {
+            if let Some(scalars) = params_expect_scalars(entries, span) {
+                return scalars;
+            }
             if let Some(array) = params_expect_array(entries, span) {
                 return array;
             }
@@ -3945,6 +3948,37 @@ fn params_index_to_i(sym: &Symbol, span: Span) -> Expr {
             parenthesized: false,
         },
     )
+}
+
+/// `params.expect(ids: [])` — the Array of scalars under one key, read by
+/// `Params.expect_scalars`, which raises ParameterMissing as Rails does.
+fn params_expect_scalars(entries: &[(Expr, Expr)], span: Span) -> Option<Expr> {
+    use crate::lower::typing::with_ty;
+    use crate::ty::Ty;
+    let [(key, value)] = entries else { return None };
+    let key = match &*key.node {
+        ExprNode::Lit { value: Literal::Sym { value } } => value.as_str().to_string(),
+        ExprNode::Lit { value: Literal::Str { value } } => value.clone(),
+        _ => return None,
+    };
+    let ExprNode::Array { elements, .. } = &*value.node else { return None };
+    if !elements.is_empty() {
+        return None;
+    }
+    let hash_ty = Ty::Hash {
+        key: Ty::Str.into(),
+        value: Ty::Class { id: crate::ident::ClassId(Symbol::from("Roundhouse::ParamValue")), args: vec![].into() }.into(),
+    };
+    Some(with_ty(Expr::new(span, ExprNode::Send {
+        recv: Some(const_path(&["Params"], span)),
+        method: Symbol::from("expect_scalars"),
+        args: vec![
+            with_ty(ivar("params", span), hash_ty),
+            with_ty(Expr::new(span, ExprNode::Lit { value: Literal::Str { value: key } }), Ty::Str),
+        ],
+        block: None,
+        parenthesized: true,
+    }), Ty::Array { elem: Ty::Str.into() }))
 }
 
 fn params_expect_array(entries: &[(Expr, Expr)], span: Span) -> Option<Expr> {
