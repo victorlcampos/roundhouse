@@ -1145,6 +1145,14 @@ impl<'a> BodyTyper<'a> {
             let left = left.clone();
             *expr = left;
         }
+        // `nil && x` (what `nil&.id` reads as) and `false && x`: a falsy literal answers itself, and the right
+        // never runs.
+        if let ExprNode::BoolOp { left, op: crate::expr::BoolOpKind::And, .. } = &*expr.node
+            && matches!(&*left.node, ExprNode::Lit { value: Literal::Nil | Literal::Bool { value: false } })
+        {
+            let left = left.clone();
+            *expr = left;
+        }
         // A direct self receiver keeps main's lookup type and identity evidence.
         let ty = if receiver && matches!(&*expr.node, ExprNode::SelfRef) {
             ctx.self_ty.clone().unwrap_or_else(unknown)
