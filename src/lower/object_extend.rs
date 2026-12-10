@@ -56,21 +56,26 @@ pub fn apply_object_extend_stub_for(
     target: crate::project::BuildTarget,
 ) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
+    let native = app.native_object_extend;
     mark_hook_bases(app);
-    lift_fresh_builtin_extends(app);
-    if target == crate::project::BuildTarget::Spinel {
-        lift_net_http_socket_rbuf_fill_extends(app);
-    }
-    super::for_each_hook_body(app, &mut |e| stub_sites(e, &mut diags));
-    for view in &mut app.views {
-        stub_sites(&mut view.body, &mut diags);
+    if !native {
+        lift_fresh_builtin_extends(app);
+        if target == crate::project::BuildTarget::Spinel {
+            lift_net_http_socket_rbuf_fill_extends(app);
+        }
+        super::for_each_hook_body(app, &mut |e| stub_sites(e, &mut diags));
+        for view in &mut app.views {
+            stub_sites(&mut view.body, &mut diags);
+        }
     }
     let library = library_index(app);
     // One closure over library classes and this file's classes. The
     // inner loop used to repeat the parent / include / prepend walk.
     let library_classes = app.library_classes.clone();
     for tm in &mut app.test_modules {
-        if let Some(setup) = &mut tm.setup {
+        if !native
+            && let Some(setup) = &mut tm.setup
+        {
             stub_sites(setup, &mut diags);
         }
         let helpers = factories(tm);
@@ -94,17 +99,21 @@ pub fn apply_object_extend_stub_for(
                 &home_constants,
                 &absolute,
             );
-            let mut seq = 0u32;
-            rewrite::rewrite_scope(&mut t.body, &classes, &modules, &helpers, &mut seq);
-            if let Some(d) = first_untraced(&t.body, &classes, &modules, &extend_defined) {
-                let keep = tm.inner_classes.len() - added;
-                tm.inner_classes.truncate(keep);
-                diags.push(d);
-                t.body = stub_expr(t.body.span);
+            if !native {
+                let mut seq = 0u32;
+                rewrite::rewrite_scope(&mut t.body, &classes, &modules, &helpers, &mut seq);
+                if let Some(d) = first_untraced(&t.body, &classes, &modules, &extend_defined) {
+                    let keep = tm.inner_classes.len() - added;
+                    tm.inner_classes.truncate(keep);
+                    diags.push(d);
+                    t.body = stub_expr(t.body.span);
+                }
             }
         }
-        for m in &mut tm.helpers {
-            stub_sites(&mut m.body, &mut diags);
+        if !native {
+            for m in &mut tm.helpers {
+                stub_sites(&mut m.body, &mut diags);
+            }
         }
     }
     diags
