@@ -401,7 +401,7 @@ fn narrowings(pred: &NarrowPred, then_branch: bool, f: &mut dyn FnMut(&VarKey, &
                 if narrow_to_nil {
                     Ty::Nil
                 } else {
-                    remove_nil(current)
+                    remove_nil_reached(current)
                 }
             });
         }
@@ -419,7 +419,7 @@ fn narrowings(pred: &NarrowPred, then_branch: bool, f: &mut dyn FnMut(&VarKey, &
         NarrowPred::IsPresent(k) | NarrowPred::IsBlank(k) => {
             let is_present = matches!(pred, NarrowPred::IsPresent(_));
             if is_present == then_branch {
-                f(k, &remove_nil);
+                f(k, &remove_nil_reached);
             }
         }
         NarrowPred::IsTruthy(k) | NarrowPred::IsFalsy(k) => {
@@ -433,9 +433,23 @@ fn narrowings(pred: &NarrowPred, then_branch: bool, f: &mut dyn FnMut(&VarKey, &
             let is_is_truthy = matches!(pred, NarrowPred::IsTruthy(_));
             let narrow_to_truthy = is_is_truthy == then_branch;
             if narrow_to_truthy {
-                f(k, &remove_nil);
+                f(k, &remove_nil_reached);
             }
         }
+    }
+}
+
+/// `remove_nil` on the side of a guard that only runs when the value is
+/// not nil. A value that can only be nil never gets there: `x && x.foo`,
+/// `x&.foo` (which reads as that) and `if x; x.foo; end` skip `x.foo`
+/// when `x` is nil, so on that side `x` is `Bottom` (unreachable) rather
+/// than `nil`. Left `nil`, the unreachable `x.foo` was reported as
+/// `no known method foo on nil` — aboard's `card&.id` in a helper whose
+/// typed call sites all passed `nil`.
+fn remove_nil_reached(ty: &Ty) -> Ty {
+    match ty {
+        Ty::Nil => Ty::Bottom,
+        other => remove_nil(other),
     }
 }
 
