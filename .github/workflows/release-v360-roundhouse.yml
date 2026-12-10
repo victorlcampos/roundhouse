@@ -1,0 +1,59 @@
+name: Build Roundhouse Linux/amd64 release (--target ruby)
+
+on:
+  push:
+    branches: [ release-v360-roundhouse-linux-amd64 ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      TAG: v360-once-ruby-1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build roundhouse (release, linux-x86_64)
+        run: |
+          cargo build --release --locked --bin roundhouse
+          strip target/release/roundhouse
+          mkdir -p /tmp/pkg/bin
+          cp target/release/roundhouse /tmp/pkg/bin/roundhouse
+          chmod 755 /tmp/pkg/bin/roundhouse
+          ls -lh target/release/roundhouse
+          ldd target/release/roundhouse
+
+      - name: Package tarball + SHA256SUMS
+        run: |
+          tar -C /tmp/pkg -czf roundhouse-linux-amd64.tar.gz bin
+          sha256sum roundhouse-linux-amd64.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          ls -lh roundhouse-linux-amd64.tar.gz
+
+      - name: Smoke test binary inside debian:bookworm-slim
+        run: |
+          docker run --rm -v "$PWD:/dist:ro" debian:bookworm-slim bash -euo pipefail -c '
+            tar -xzf /dist/roundhouse-linux-amd64.tar.gz -C /usr/local
+            roundhouse --version
+            roundhouse --help >/dev/null
+          '
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete "$TAG" --yes || true
+          git tag -f "$TAG"
+          git push -f origin "$TAG"
+          gh release create "$TAG" \
+            roundhouse-linux-amd64.tar.gz \
+            SHA256SUMS \
+            --title "Roundhouse Linux/amd64 ($TAG)" \
+            --notes "Built from virtual360-io/roundhouse@v360-once-all-prs (${{ github.sha }}), including upstream PR #2633 (frozen view literals + C-accelerated CRuby URL encoding)."
