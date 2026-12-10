@@ -21,7 +21,7 @@ const SCHEMA: &str = "ActiveRecord::Schema.define(version: 1) do\n  create_table
 const APPLICATION_RECORD: &str = "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n";
 const WIDGET: &str = "class Widget < ApplicationRecord\nend\n";
 const APPLICATION_CONTROLLER: &str = "class ApplicationController < ActionController::Base\nend\n";
-const ROUTES: &str = "Rails.application.routes.draw do\n  resources :widgets\nend\n";
+const ROUTES: &str = "Rails.application.routes.draw do\n  resources :widgets\n  resources :probes\nend\n";
 
 fn dispatch_failures(path: &str, source: &str) -> Vec<Diagnostic> {
     let mut app = ingest_app_from_tree(HashMap::from([
@@ -42,50 +42,54 @@ fn dispatch_failures(path: &str, source: &str) -> Vec<Diagnostic> {
 
 #[test]
 fn safe_navigation_on_a_nil_local_is_not_a_dispatch_failure() {
-    let source = r#"class Probe
-  def self.id_of
+    let source = r#"class ProbesController < ApplicationController
+  def id_of
     widget = nil
     widget&.name
   end
 
-  def self.chained
+  def chained
     widget = nil
     widget&.name&.upcase
   end
 
-  def self.anded
+  def anded
     widget = nil
     widget && widget.name
   end
+
+  def literal
+    nil&.id
+  end
 end
 "#;
-    let failures = dispatch_failures("app/lib/probe.rb", source);
+    let failures = dispatch_failures("app/controllers/probes_controller.rb", source);
     assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[test]
 fn a_truthiness_guard_on_a_nil_local_is_not_a_dispatch_failure() {
-    let source = r#"class Probe
-  def self.when_present
+    let source = r#"class ProbesController < ApplicationController
+  def when_present
     widget = nil
     if widget
       widget.name
     end
   end
 
-  def self.unless_nil
+  def unless_nil
     widget = nil
     widget.name unless widget.nil?
   end
 
-  def self.early_return
+  def early_return
     widget = nil
     return unless widget
     widget.name
   end
 end
 "#;
-    let failures = dispatch_failures("app/lib/probe.rb", source);
+    let failures = dispatch_failures("app/controllers/probes_controller.rb", source);
     assert!(failures.is_empty(), "{failures:?}");
 }
 
@@ -93,14 +97,14 @@ end
 fn a_nil_local_still_fails_where_the_call_runs() {
     // The guard is what makes the call unreachable: an unguarded call on
     // a nil local runs, and is still reported.
-    let source = r#"class Probe
-  def self.unguarded
+    let source = r#"class ProbesController < ApplicationController
+  def unguarded
     widget = nil
     widget.name
   end
 end
 "#;
-    let failures = dispatch_failures("app/lib/probe.rb", source);
+    let failures = dispatch_failures("app/controllers/probes_controller.rb", source);
     assert_eq!(failures.len(), 1, "{failures:?}");
 }
 
